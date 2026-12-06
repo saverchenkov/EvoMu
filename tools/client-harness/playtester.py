@@ -2612,18 +2612,194 @@ def compile_eve_server(worktree_dir: Path) -> Tuple[bool, Path, str]:
 # Client Staging (Isolated for Playtester)
 # ---------------------------------------------------------------------------
 
+_SAFE_EVE_SETTINGS_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_RESERVED_EVE_SETTINGS_PROFILES = frozenset({"default"})
+
+
+def default_eve_settings_root() -> Path:
+    """Return the default macOS CCP/EVE client settings root directory."""
+    return Path(os.path.expanduser("~/Library/Application Support/CCP/EVE"))
+
+
+def validate_eve_settings_profile(
+    profile: Optional[str],
+    *,
+    allow_empty: bool = True,
+    allow_default: bool = True,
+) -> str:
+    """Validate an EVE `/settingsprofile=<name>` identifier fail-closed."""
+    if profile is None:
+        raw = ""
+    elif isinstance(profile, str):
+        raw = profile
+    else:
+        raise ValueError(f"Invalid EVE settings profile type: {type(profile).__name__}")
+    if raw == "":
+        if allow_empty:
+            return ""
+        raise ValueError("EVE settings profile must be non-empty for isolated runs")
+    if not _SAFE_EVE_SETTINGS_PROFILE_RE.match(raw):
+        raise ValueError(
+            f"Invalid EVE settings profile {raw!r}: must match {_SAFE_EVE_SETTINGS_PROFILE_RE.pattern}"
+        )
+    if not allow_default and raw.lower() in _RESERVED_EVE_SETTINGS_PROFILES:
+        raise ValueError(
+            f"Reserved default EVE settings profile {raw!r} cannot be used for isolated runs"
+        )
+    return raw
+
+
+def derive_ui_scenario_settings_profile(
+    scenario_id: str,
+    run_scope: Optional[Any] = None,
+    *,
+    base_profile: str = "",
+) -> str:
+    """Derive a deterministic isolated EVE `/settingsprofile=<name>` distinct from default soak settings."""
+    explicit = validate_eve_settings_profile(
+        base_profile,
+        allow_empty=True,
+        allow_default=False,
+    )
+    if explicit:
+        return explicit
+    scen_slug = re.sub(r"[^a-z0-9]+", "_", str(scenario_id or "scenario").strip().lower()).strip("_")
+    scen_slug = (scen_slug or "scenario")[:32].rstrip("_") or "scenario"
+    if run_scope is not None and str(run_scope).strip():
+        try:
+            scope_key = str(Path(run_scope).resolve())
+        except Exception:
+            scope_key = str(run_scope).strip()
+    else:
+        scope_key = scen_slug
+    scope_hash = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:8]
+    profile = f"evomu_ui_{scen_slug}_{scope_hash}"
+    return validate_eve_settings_profile(profile, allow_empty=False, allow_default=False)
+
+
+def resolve_eve_profile_slug(stage_dir: Path, server_host: str = "127.0.0.1") -> str:
+    """Compute EVE V24.01's CCP/EVE profile folder slug for a staged client directory."""
+    if stage_dir is None or not str(stage_dir).strip():
+        raise ValueError("stage_dir must be a non-empty path")
+    host = str(server_host or "").strip().lower()
+    if not host or any(ch in host for ch in ("/", "\\", "\x00")) or ".." in host:
+        raise ValueError(f"Invalid EVE server host for settings slug: {server_host!r}")
+    resolved = Path(stage_dir).resolve()
+    slug_base = str(resolved).lower().replace("/", "_").replace("\\", "_").replace(" ", "_")
+    return f"{slug_base}_{host}"
+
+
+def resolve_eve_settings_dir(
+    stage_dir: Path,
+    settings_profile: str = "",
+    *,
+    settings_root: Optional[Path] = None,
+    server_host: str = "127.0.0.1",
+) -> Path:
+    """Resolve `~/Library/Application Support/CCP/EVE/<slug>/settings[_<profile>]` fail-closed."""
+    prof = validate_eve_settings_profile(settings_profile, allow_empty=True, allow_default=True)
+    if settings_root is not None:
+        if not str(settings_root).strip():
+            raise ValueError("settings_root must not be empty")
+        root_dir = Path(settings_root).resolve()
+    else:
+        root_dir = default_eve_settings_root().resolve()
+    slug = resolve_eve_profile_slug(stage_dir, server_host=server_host)
+    profile_parent = root_dir / slug
+    if profile_parent.is_symlink():
+        raise ValueError(f"Refusing symlinked EVE settings profile parent: {profile_parent}")
+    resolved_parent = profile_parent.resolve()
+    if resolved_parent.parent != root_dir or resolved_parent.name != slug:
+        raise ValueError(f"EVE settings profile parent escaped base directory: {profile_parent}")
+    folder_name = f"settings_{prof}" if prof else "settings"
+    target = resolved_parent / folder_name
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlinked EVE settings directory: {target}")
+    resolved_target = target.resolve()
+    if resolved_target.parent != resolved_parent or resolved_target.name != folder_name:
+        raise ValueError(f"EVE settings directory escaped profile parent: {target}")
+    return resolved_target
+
+
+def reset_isolated_eve_settings_dir(
+    stage_dir: Path,
+    settings_profile: str,
+    *,
+    settings_root: Optional[Path] = None,
+    server_host: str = "127.0.0.1",
+) -> Path:
+    """Remove stale `core_char_*.dat`/`core_user_*.dat` inside an isolated `settings_<profile>` dir."""
+    prof = validate_eve_settings_profile(settings_profile, allow_empty=False, allow_default=False)
+    target = resolve_eve_settings_dir(
+        stage_dir,
+        prof,
+        settings_root=settings_root,
+        server_host=server_host,
+    )
+    if target.name.lower() in ("settings", "settings_default") or target.name != f"settings_{prof}":
+        raise ValueError(f"Refusing to reset non-isolated EVE settings directory: {target}")
+    if target.is_symlink():
+        raise ValueError(f"Refusing to reset symlinked EVE settings directory: {target}")
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"Expected isolated EVE settings directory, found non-directory: {target}")
+        shutil.rmtree(target)
+    return target
+
+
+def cleanup_isolated_eve_settings_dir(
+    stage_dir: Path,
+    settings_profile: str,
+    *,
+    settings_root: Optional[Path] = None,
+    server_host: str = "127.0.0.1",
+) -> bool:
+    """Delete an isolated `settings_<profile>` directory after scenario teardown; never touches default settings."""
+    prof = validate_eve_settings_profile(settings_profile, allow_empty=False, allow_default=False)
+    target = resolve_eve_settings_dir(
+        stage_dir,
+        prof,
+        settings_root=settings_root,
+        server_host=server_host,
+    )
+    if target.name.lower() in ("settings", "settings_default") or target.name != f"settings_{prof}":
+        raise ValueError(f"Refusing to clean up non-isolated EVE settings directory: {target}")
+    if target.is_symlink():
+        raise ValueError(f"Refusing to clean up symlinked EVE settings directory: {target}")
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"Expected isolated EVE settings directory, found non-directory: {target}")
+        shutil.rmtree(target)
+        return True
+    return False
+
+
 def stage_playtester_client(
     staged_app: Optional[Path],
     inclient_cfg_path: Path,
     hook_port: int,
     system_build_dir: Optional[Path] = None,
     cache_root: Optional[Path] = None,
+    settings_profile: str = "",
+    eve_settings_root: Optional[Path] = None,
+    reset_settings_profile: bool = False,
 ) -> Path:
     """
     Ensure `~/.cache/evomu/client_build_<build>_playtester` exists (with `bin64/exefile`)
     and has the playtester's `evomu_py_site/sitecustomize.py` + `tools/startup/evomu_playtester.py`
     installed without colliding with `run_journeys`.
     """
+    validated_profile = validate_eve_settings_profile(
+        settings_profile,
+        allow_empty=True,
+        allow_default=True,
+    )
+    if reset_settings_profile:
+        validate_eve_settings_profile(
+            validated_profile,
+            allow_empty=False,
+            allow_default=False,
+        )
     sys_dir = system_build_dir if system_build_dir is not None else SYSTEM_EVE_BUILD_DIR
     croot = cache_root if cache_root is not None else DEFAULT_CACHE_ROOT
     stage_dir = (
@@ -2755,15 +2931,23 @@ except Exception:
         w_top = int(default_spec["top"])
         w_ui_scale = float(default_spec["ui_scale"])
 
-        profile_slug = str(stage_dir.resolve()).lower().replace("/", "_") + "_127.0.0.1"
-        ccp_settings_dir = (
-            Path(os.path.expanduser("~/Library/Application Support/CCP/EVE"))
-            / profile_slug
-            / "settings"
-        )
-        ccp_settings_dir.mkdir(parents=True, exist_ok=True)
-        ts_ft = 135000000000000000
-        core_public_yaml = f"""audio:
+        if eve_settings_root is not None or sys.platform == "darwin":
+            if reset_settings_profile:
+                reset_isolated_eve_settings_dir(
+                    stage_dir,
+                    validated_profile,
+                    settings_root=eve_settings_root,
+                    server_host="127.0.0.1",
+                )
+            ccp_settings_dir = resolve_eve_settings_dir(
+                stage_dir,
+                validated_profile,
+                settings_root=eve_settings_root,
+                server_host="127.0.0.1",
+            )
+            ccp_settings_dir.mkdir(parents=True, exist_ok=True)
+            ts_ft = 135000000000000000
+            core_public_yaml = f"""audio:
   eveampGain: [{ts_ft}, 0.0]
   evevoiceGain: [{ts_ft}, 0.0]
   masterVolume: [{ts_ft}, 0.0]
@@ -2812,7 +2996,9 @@ ui:
   __migrate_existing_font_size_settings_down_one_size__: [{ts_ft}, true]
   clientFontSize: [{ts_ft}, 1]
 """
-        (ccp_settings_dir / "core_public__.yaml").write_text(core_public_yaml, encoding="utf-8")
+            (ccp_settings_dir / "core_public__.yaml").write_text(core_public_yaml, encoding="utf-8")
+    except ValueError:
+        raise
     except Exception as exc:
         log_warn(f"Could not pre-seed windowed core_public__.yaml: {exc}")
 
@@ -2864,8 +3050,13 @@ def build_client_launch_env_and_cmd(
         env["EVOMU_HOST_GM_PORT"] = str(host_gm_port)
     else:
         env.pop("EVOMU_HOST_GM_PORT", None)
-    if settings_profile:
-        env["EVOMU_SETTINGS_PROFILE"] = str(settings_profile)
+    validated_profile = validate_eve_settings_profile(
+        settings_profile,
+        allow_empty=True,
+        allow_default=True,
+    )
+    if validated_profile:
+        env["EVOMU_SETTINGS_PROFILE"] = validated_profile
     else:
         env.pop("EVOMU_SETTINGS_PROFILE", None)
     eff_platform = platform_name if platform_name is not None else sys.platform
@@ -2884,8 +3075,8 @@ def build_client_launch_env_and_cmd(
     ]
     if silent:
         cmd.append("/silent")
-    if settings_profile:
-        cmd.append(f"/settingsprofile={settings_profile}")
+    if validated_profile:
+        cmd.append(f"/settingsprofile={validated_profile}")
     cmd.append(f"/ssoToken={sso_token}")
     return env, cmd
 
@@ -20558,7 +20749,14 @@ class PlaytesterRunner:
         self.stop_client()
         host_gm_port = self._host_gm_port_for_client(ensure=True)
         inclient_cfg = self.write_inclient_cfg()
-        stage_dir = stage_playtester_client(self.staged_app, inclient_cfg, self.ports["rpc"])
+        settings_profile = str(getattr(self.args, "settings_profile", "") or "")
+        stage_dir = stage_playtester_client(
+            self.staged_app,
+            inclient_cfg,
+            self.ports["rpc"],
+            settings_profile=settings_profile,
+            eve_settings_root=getattr(self, "eve_settings_root", None),
+        )
 
         exefile = stage_dir / "bin64" / "exefile"
         if not exefile.exists():
@@ -23652,6 +23850,47 @@ def _allocate_ephemeral_ports(
     return ports
 
 
+def resolve_seeded_character_name_from_db(
+    world_db_path: Optional[Path],
+    char_id: int,
+) -> Optional[str]:
+    """Query the seeded primary character's actual name from `harness_world.sqlite`."""
+    if world_db_path is None or not str(world_db_path).strip():
+        return None
+    try:
+        cid = int(char_id)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    db_path = Path(world_db_path)
+    if not db_path.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
+        except Exception:
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+        row = conn.execute(
+            "SELECT name FROM characters WHERE character_id = ?",
+            (cid,),
+        ).fetchone()
+        if row and row[0] is not None:
+            resolved = str(row[0]).strip()
+            if resolved:
+                return resolved
+        return None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class ScenarioRunner(PlaytesterRunner):
     """Deterministic zero-LLM scripted UI runner executing scenario files end-to-end."""
 
@@ -23728,6 +23967,13 @@ class ScenarioRunner(PlaytesterRunner):
         self._active_expected_characters: List[str] = []
         self._last_boot_result: Dict[str, Any] = {}
         self._client_launch_server_log_offset: int = 0
+        self._active_settings_profile: str = ""
+        self._active_settings_profile_auto: bool = False
+        self._active_stage_dir: Optional[Path] = None
+        self.eve_settings_root: Optional[Path] = None
+        explicit_profile = str(getattr(args, "settings_profile", "") or "")
+        if explicit_profile:
+            validate_eve_settings_profile(explicit_profile, allow_empty=False, allow_default=False)
 
     def _refresh_scenario_ports(self) -> None:
         """Allocate unique free localhost ports for non-explicit or zero port slots."""
@@ -23757,6 +24003,35 @@ class ScenarioRunner(PlaytesterRunner):
 
     def _default_target_char_id(self) -> int:
         return int(self._scenario_auth_params()[2] or 90000001)
+
+    def _resolve_primary_character_name(self) -> str:
+        """Resolve the primary character's seeded name from scenario SQLite DB before falling back."""
+        user_cfg, _, char_id_cfg, _ = self._scenario_auth_params()
+        try:
+            cid = int(char_id_cfg or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        db_name = resolve_seeded_character_name_from_db(getattr(self, "world_db_path", None), cid)
+        if db_name:
+            return db_name
+        starting_state = getattr(self, "_active_starting_state", None) or {}
+        explicit_name = str(starting_state.get("character_name") or "").strip()
+        if explicit_name:
+            return explicit_name
+        return "Demo Pilot" if user_cfg == "demo" else f"Scenario {user_cfg}"
+
+    def _resolve_scenario_settings_profile(self, scenario_id: Optional[str] = None) -> Tuple[str, bool]:
+        """Return `(profile_name, is_auto_generated)` for isolated scenario EVE client settings."""
+        explicit = str(getattr(getattr(self, "args", None), "settings_profile", "") or "")
+        if explicit:
+            prof = validate_eve_settings_profile(explicit, allow_empty=False, allow_default=False)
+            return prof, False
+        run_dir = getattr(self, "current_run_dir", None)
+        sid = str(scenario_id or "").strip() or (
+            run_dir.name if run_dir is not None and run_dir.name else "scenario"
+        )
+        scope = run_dir or getattr(self, "out_dir", None) or sid
+        return derive_ui_scenario_settings_profile(sid, run_scope=scope), True
 
     def _scenario_requires_gm(self) -> bool:
         return any(
@@ -23887,6 +24162,9 @@ class ScenarioRunner(PlaytesterRunner):
         payload["char_id"] = char_id
         payload["defer_char_select"] = defer_cs
         payload["scenario_mode"] = True
+        active_profile = str(getattr(self, "_active_settings_profile", "") or "")
+        if active_profile:
+            payload["settings_profile"] = active_profile
         cfg_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return cfg_path
 
@@ -23901,8 +24179,27 @@ class ScenarioRunner(PlaytesterRunner):
     def start_client(self, _retry_after_downtime: bool = True) -> bool:
         self.stop_client()
         host_gm_port = self._host_gm_port_for_client(ensure=True)
+        settings_profile = str(getattr(self, "_active_settings_profile", "") or "")
+        if not settings_profile:
+            settings_profile, is_auto = self._resolve_scenario_settings_profile()
+            self._active_settings_profile = settings_profile
+            self._active_settings_profile_auto = is_auto
+        else:
+            settings_profile = validate_eve_settings_profile(
+                settings_profile,
+                allow_empty=False,
+                allow_default=False,
+            )
         inclient_cfg = self.write_inclient_cfg()
-        stage_dir = stage_playtester_client(self.staged_app, inclient_cfg, self.ports["rpc"])
+        stage_dir = stage_playtester_client(
+            self.staged_app,
+            inclient_cfg,
+            self.ports["rpc"],
+            settings_profile=settings_profile,
+            eve_settings_root=getattr(self, "eve_settings_root", None),
+            reset_settings_profile=True,
+        )
+        self._active_stage_dir = stage_dir
         exefile = stage_dir / "bin64" / "exefile"
         if not exefile.exists():
             raise RuntimeError(f"exefile not found at {exefile}")
@@ -23927,7 +24224,7 @@ class ScenarioRunner(PlaytesterRunner):
             server_guards_disabled=True,
             foreground=bool(getattr(self.args, "foreground", False)),
             silent=bool(getattr(self.args, "silent", False)),
-            settings_profile=str(getattr(self.args, "settings_profile", "") or ""),
+            settings_profile=settings_profile,
             parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
         )
         self._pre_crashmon_pids = self._crashmon_pids()
@@ -24001,11 +24298,13 @@ class ScenarioRunner(PlaytesterRunner):
         try:
             sm_tmp.RemoteSvc("authentication").Login(user, password)
             existing = sm_tmp.RemoteSvc("charUnboundMgr").GetCharactersToSelect() or []
+            existing_low: Set[str] = set()
             for ch in existing:
                 cname = getattr(ch, "characterName", None) or (ch.get("characterName") if isinstance(ch, dict) else None)
-                if cname:
-                    names.append(str(cname))
-            existing_low = {n.lower() for n in names}
+                cname_str = str(cname).strip() if cname is not None else ""
+                if cname_str and cname_str.lower() not in existing_low:
+                    names.append(cname_str)
+                    existing_low.add(cname_str.lower())
             for spec in extra_chars:
                 cname = str(spec.get("name") or "Scenario Pilot Two").strip()
                 if cname.lower() in existing_low:
@@ -24368,6 +24667,15 @@ class ScenarioRunner(PlaytesterRunner):
         self.current_run_dir = scen_dir
         prev_world_dir = getattr(self, "world_dir", None)
         prev_world_db_path = getattr(self, "world_db_path", None)
+        prev_settings_profile = str(getattr(self, "_active_settings_profile", "") or "")
+        prev_settings_profile_auto = bool(getattr(self, "_active_settings_profile_auto", False))
+        prev_stage_dir = getattr(self, "_active_stage_dir", None)
+        active_settings_profile, active_settings_profile_auto = self._resolve_scenario_settings_profile(
+            scenario_id=sid
+        )
+        self._active_settings_profile = active_settings_profile
+        self._active_settings_profile_auto = active_settings_profile_auto
+        self._active_stage_dir = None
         self._active_starting_state = dict(scenario.get("starting_state") or {})
         self._active_declared_setup_steps = list(scenario.get("declared_setup_steps") or [])
         self._active_expected_characters = []
@@ -24483,11 +24791,7 @@ class ScenarioRunner(PlaytesterRunner):
                     pre_state = dict(boot_state)
                     last_live_skill_state = _extract_sticky_skills_snapshot(boot_state)
                     recent_rpcs: List[str] = [_format_rpc_name(c) for c in startup_calls if _format_rpc_name(c)]
-                    user_cfg, _, _, _ = self._scenario_auth_params()
-                    primary_char_name = str(
-                        self._active_starting_state.get("character_name")
-                        or ("Demo Pilot" if user_cfg == "demo" else f"Scenario {user_cfg}")
-                    )
+                    primary_char_name = self._resolve_primary_character_name()
 
                     for idx, step in enumerate(scenario["steps"]):
                         step_num = idx + 1
@@ -24724,6 +25028,28 @@ class ScenarioRunner(PlaytesterRunner):
             self._close_gm_bridge()
             self.stop_client()
             self.stop_server()
+            cleanup_stage = getattr(self, "_active_stage_dir", None)
+            cleanup_root = getattr(self, "eve_settings_root", None)
+            if (
+                active_settings_profile_auto
+                and active_settings_profile
+                and cleanup_stage is not None
+                and (cleanup_root is not None or sys.platform == "darwin")
+            ):
+                try:
+                    cleanup_isolated_eve_settings_dir(
+                        cleanup_stage,
+                        active_settings_profile,
+                        settings_root=cleanup_root,
+                        server_host="127.0.0.1",
+                    )
+                except Exception as exc:
+                    log_warn(
+                        f"Could not clean up isolated EVE settings profile {active_settings_profile!r}: {exc}"
+                    )
+            self._active_settings_profile = prev_settings_profile
+            self._active_settings_profile_auto = prev_settings_profile_auto
+            self._active_stage_dir = prev_stage_dir
             if getattr(self, "isolated_world", False):
                 self.world_dir = prev_world_dir
                 self.world_db_path = prev_world_db_path
@@ -24841,6 +25167,7 @@ class ScenarioRunner(PlaytesterRunner):
             "client_logs": [str(p) for p in client_logs],
             "log_errors": log_errors,
             "destiny_log_classification": destiny_cls,
+            "settings_profile": active_settings_profile,
         }
         return journey_entry, meta
 
