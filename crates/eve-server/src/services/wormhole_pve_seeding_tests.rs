@@ -86,3 +86,84 @@ async fn test_wormhole_pve_seeding_sentries_loot_and_special_systems() {
         assert_eq!(ent.archetype, arch);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn special_wh_seeded_hackable_containers_persist_positions_spawn_balls_and_rehydrate_gh1777() {
+    use crate::services::pve_exploration::read_pve_exploration_reg;
+    use crate::system_actor::SessionArrivalWakeReason;
+
+    // Covers both C13 (31_002_585) and standard shattered WH (31_002_510) seeding + reactivation.
+    for sys_id in [31_002_585_u32, 31_002_510_u32] {
+        let ctx = ServerContext::new();
+        let h1 = ctx.systems.get_or_spawn(sys_id);
+        assert!(seed_special_wormhole_pve_sites(&ctx, sys_id).await);
+
+        let sites_with_cans: Vec<(String, [f64; 3], Vec<i64>)> = read_pve_exploration_reg(&ctx, |reg| {
+            reg.sites_by_system
+                .get(&sys_id)
+                .expect("special wh sites")
+                .iter()
+                .filter(|s| !s.hackable_can_ids.is_empty())
+                .map(|s| (s.site_id.clone(), s.position, s.hackable_can_ids.clone()))
+                .collect()
+        });
+        assert!(!sites_with_cans.is_empty(), "special WH {sys_id} must seed hackable Data/Relic sites");
+
+        let mut expected_cans = Vec::new();
+        for (site_id, site_pos, can_ids) in &sites_with_cans {
+            assert_eq!(can_ids.len(), 3, "special WH {sys_id}/{site_id} must allocate 3 cans");
+            let site_v = DVec3::from_array(*site_pos);
+            for &cid in can_ids {
+                let (item, pos) = ctx.db.with_snapshot(|snap| {
+                    (
+                        snap.items.get(&cid).cloned(),
+                        snap.item_positions.get(&cid).copied(),
+                    )
+                });
+                let item = item.unwrap_or_else(|| panic!("special WH {sys_id} missing DB item {cid}"));
+                let pos = pos.unwrap_or_else(|| panic!("special WH {sys_id} missing item_positions {cid}"));
+                let pos_v = DVec3::from_array(pos);
+                let dist = pos_v.distance(site_v);
+                assert!(
+                    (100.0..=3_000.0).contains(&dist),
+                    "special WH can {cid} in {site_id} must cluster around site pos (dist={dist}m)"
+                );
+
+                let (_, ball) = h1
+                    .get_ball_snapshot(cid)
+                    .await
+                    .expect("can ball query")
+                    .unwrap_or_else(|| panic!("special WH {sys_id} missing live Ballpark ball for can {cid}"));
+                assert_eq!(ball.type_id, item.type_id);
+                assert_eq!(ball.position, pos_v);
+
+                let (group_id, category_id) = h1
+                    .test_with_ballpark_async(move |bp| {
+                        let meta = eve_destiny::wire::resolve_slim_item_meta(Some(bp), &ball);
+                        (meta.group_id, meta.category_id)
+                    })
+                    .await;
+                assert_ne!(category_id, 11);
+                assert!(group_id > 0 && category_id > 0);
+                expected_cans.push((cid, item.type_id, pos_v));
+            }
+        }
+
+        // Stop system and verify rehydration restores all special WH hackable container balls.
+        assert!(ctx.systems.stop_system(sys_id).await);
+        let h2 = ctx
+            .systems
+            .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+            .await
+            .expect("reactivate special WH");
+        for (cid, tid, expected_pos) in expected_cans {
+            let (_, ball) = h2
+                .get_ball_snapshot(cid)
+                .await
+                .expect("rehydrated can ball query")
+                .unwrap_or_else(|| panic!("special WH {sys_id} missing rehydrated can ball {cid}"));
+            assert_eq!(ball.type_id, tid);
+            assert_eq!(ball.position, expected_pos);
+        }
+    }
+}

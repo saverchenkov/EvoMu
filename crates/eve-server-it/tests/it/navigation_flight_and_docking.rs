@@ -925,6 +925,383 @@ async fn test_navigation_slash_moveme_cross_system_defers_set_state_until_beyonc
 }
 
 #[tokio::test]
+async fn test_navigation_random_jump_filament_defers_set_state_until_beyonce_bind_gh1779() {
+    use eve_db::InventoryFlag;
+    use eve_testkit::client_harness::{
+        extract_bound_id_from_wire_rep, ClientCallOutput, ClientWireFrame, ClientWireFrameKind,
+    };
+
+    const FILAMENT_TYPE_NEEDLEJACK_NOISE_5: u32 = 53_977;
+
+    fn extract_destiny_action_names_and_dicts(
+        frames: &[ClientWireFrame],
+    ) -> (Vec<String>, Vec<&PyRep>, bool) {
+        let mut actions = Vec::new();
+        let mut set_state_dicts = Vec::new();
+        let mut has_set_state_flag = false;
+        for frame in frames {
+            let ClientWireFrameKind::DoDestinyUpdate {
+                has_set_state,
+                updates,
+                ..
+            } = &frame.kind
+            else {
+                continue;
+            };
+            has_set_state_flag |= *has_set_state;
+            let entries = match updates {
+                PyRep::List(v) | PyRep::Tuple(v) => v.as_slice(),
+                _ => &[],
+            };
+            for entry in entries {
+                let outer = match entry {
+                    PyRep::Tuple(v) | PyRep::List(v) => v.as_slice(),
+                    _ => continue,
+                };
+                let call = match outer.get(1) {
+                    Some(PyRep::Tuple(v) | PyRep::List(v)) => v.as_slice(),
+                    _ => continue,
+                };
+                let Some(name) = call.first().and_then(|v| match v {
+                    PyRep::String(s) => Some(s.as_str()),
+                    PyRep::Bytes(b) => std::str::from_utf8(b).ok(),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                actions.push(name.to_string());
+                if name == "SetState" {
+                    let args = match call.get(1) {
+                        Some(PyRep::Tuple(v) | PyRep::List(v)) => v.as_slice(),
+                        _ => &[],
+                    };
+                    if let Some(dict) = args.first() {
+                        set_state_dicts.push(dict);
+                    }
+                }
+            }
+        }
+        (actions, set_state_dicts, has_set_state_flag)
+    }
+
+    fn describe_frames(frames: &[ClientWireFrame]) -> Vec<String> {
+        frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match &f.kind {
+                ClientWireFrameKind::SessionChange { .. } => format!("[{i}] SessionChange"),
+                ClientWireFrameKind::CallRsp { call_id, .. } => format!("[{i}] CallRsp({call_id})"),
+                ClientWireFrameKind::ErrorResponse { call_id, .. } => {
+                    format!("[{i}] ErrorResponse({call_id})")
+                }
+                ClientWireFrameKind::Notification { event, .. } => {
+                    format!("[{i}] Notification({event})")
+                }
+                ClientWireFrameKind::DoDestinyUpdate {
+                    epoch,
+                    stamp,
+                    has_set_state,
+                    updates,
+                    ..
+                } => {
+                    let (acts, _, _) = extract_destiny_action_names_and_dicts(std::slice::from_ref(f));
+                    let count = match updates {
+                        PyRep::List(v) | PyRep::Tuple(v) => v.len(),
+                        _ => 0,
+                    };
+                    format!(
+                        "[{i}] DoDestinyUpdate(epoch={epoch}, stamp={stamp}, set_state={has_set_state}, n={count}, actions={acts:?})"
+                    )
+                }
+            })
+            .collect()
+    }
+
+    fn assert_no_dest_ballpark_before_bind(
+        stage: &str,
+        frames: &[ClientWireFrame],
+        allow_pre_sc_old_epoch: Option<u32>,
+    ) {
+        let (actions, set_state_dicts, has_set_state_flag) =
+            extract_destiny_action_names_and_dicts(frames);
+        let summary = describe_frames(frames);
+        assert!(
+            !has_set_state_flag && set_state_dicts.is_empty(),
+            "{stage} must NOT emit SetState before destination ballpark bind (#1779): frames={summary:#?}"
+        );
+        let sc_idx = frames
+            .iter()
+            .position(|f| matches!(f.kind, ClientWireFrameKind::SessionChange { .. }));
+        for (idx, frame) in frames.iter().enumerate() {
+            let ClientWireFrameKind::DoDestinyUpdate { epoch, .. } = &frame.kind else {
+                continue;
+            };
+            let allowed_pre_sc = match (allow_pre_sc_old_epoch, sc_idx) {
+                (Some(old_epoch), Some(sc)) => idx < sc && *epoch <= old_epoch,
+                _ => false,
+            };
+            assert!(
+                allowed_pre_sc,
+                "{stage} must NOT emit destination/post-SessionChange DoDestinyUpdate before ballpark bind (#1779): idx={idx}, sc_idx={sc_idx:?}, epoch={epoch}, actions={actions:?}, frames={summary:#?}"
+            );
+        }
+    }
+
+    fn assert_single_valid_set_state(
+        stage: &str,
+        out: &ClientCallOutput,
+        expected_ship_id: i64,
+        expected_dest_sys: u32,
+    ) {
+        let (actions, set_state_dicts, has_set_state_flag) =
+            extract_destiny_action_names_and_dicts(&out.frames);
+        assert!(
+            has_set_state_flag && set_state_dicts.len() == 1,
+            "{stage} must emit exactly one SetState frame (#1779): count={}, actions={actions:?}",
+            set_state_dicts.len()
+        );
+        assert_eq!(
+            actions.first().map(String::as_str),
+            Some("SetState"),
+            "{stage} must open with SetState before any AddBalls (#1779): actions={actions:?}"
+        );
+        let ss = set_state_dicts[0];
+        let ego = ss.dict_get("ego").and_then(|v| v.as_i64());
+        assert_eq!(
+            ego,
+            Some(expected_ship_id),
+            "{stage} SetState.ego must match jumped ship {expected_ship_id}, got {ego:?}"
+        );
+        assert!(
+            matches!(ss.dict_get("state"), Some(PyRep::Bytes(b)) if !b.is_empty()),
+            "{stage} SetState must include non-empty binary state buffer"
+        );
+        let Some(PyRep::List(slims)) = ss.dict_get("slims") else {
+            panic!("{stage} SetState must include slims list: {ss:?}");
+        };
+        assert!(
+            slims
+                .iter()
+                .any(|slim| slim.dict_get("itemID").and_then(|v| v.as_i64()) == Some(expected_ship_id)),
+            "{stage} SetState.slims must include jumped ship {expected_ship_id}"
+        );
+        let sol_item_id = ss
+            .dict_get("solItem")
+            .and_then(|s| s.dict_get("itemID"))
+            .and_then(|v| v.as_i64());
+        assert_eq!(
+            sol_item_id,
+            Some(i64::from(expected_dest_sys)),
+            "{stage} SetState.solItem must match dest system {expected_dest_sys}, got {sol_item_id:?}"
+        );
+    }
+
+    let ctx = crate::seasons_and_campaigns::fast_real_sde_ctx();
+    common::pin_clock(&ctx);
+    let kw = HashMap::new();
+
+    // Pilot A exercises: ActivateRandomJumpFilament -> 1Hz ticks -> pre-bind RPCs (`skillMgr2`, `essMgr`) ->
+    // `beyonce.MachoBindObject(dest_sys)` (then `GetFormations` must not replay `SetState`).
+    // Pilot B exercises: ActivateRandomJumpFilament -> pre-bind RPCs -> `beyonce.GetFormations` -> `MachoBindObject`.
+    let cid_a: i64 = 99_177_901;
+    let cid_b: i64 = 99_177_902;
+    ctx.db
+        .provision_gm_account("fil_wire_a", "pass", cid_a, "Filament Wire Pilot A");
+    ctx.db
+        .provision_gm_account("fil_wire_b", "pass", cid_b, "Filament Wire Pilot B");
+
+    let mut h_a = common::new_wire_harness(&ctx, 99_177_901);
+    h_a.call_ok(
+        "authentication",
+        None,
+        "Login",
+        &[PyRep::String("fil_wire_a".into()), PyRep::String("pass".into())],
+        &kw,
+    )
+    .await;
+    h_a.call_ok("charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(cid_a)], &kw)
+        .await;
+    let ship_a = ctx.db.with_snapshot(|s| s.characters[&cid_a].active_ship_id);
+
+    let mut h_b = common::new_wire_harness(&ctx, 99_177_902);
+    h_b.call_ok(
+        "authentication",
+        None,
+        "Login",
+        &[PyRep::String("fil_wire_b".into()), PyRep::String("pass".into())],
+        &kw,
+    )
+    .await;
+    h_b.call_ok("charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(cid_b)], &kw)
+        .await;
+    let ship_b = ctx.db.with_snapshot(|s| s.characters[&cid_b].active_ship_id);
+
+    let fil_a = ctx
+        .db
+        .add_or_stack_item(cid_a, ship_a, InventoryFlag::Cargo, FILAMENT_TYPE_NEEDLEJACK_NOISE_5, 1)
+        .expect("grant filament A")
+        .item_id;
+    let fil_b = ctx
+        .db
+        .add_or_stack_item(cid_b, ship_b, InventoryFlag::Cargo, FILAMENT_TYPE_NEEDLEJACK_NOISE_5, 1)
+        .expect("grant filament B")
+        .item_id;
+
+    let jita_handle = ctx.systems.get_or_spawn(JITA_SYS);
+    let safe_pos_a = DVec3::new(1.5e13, -2.1e13, 0.9e13);
+    let safe_pos_b = DVec3::new(1.5e13 + 25_000.0, -2.1e13, 0.9e13);
+    for (h, ship, pos) in [(&mut h_a, ship_a, safe_pos_a), (&mut h_b, ship_b, safe_pos_b)] {
+        ctx.advance_secs(12);
+        h.call_ok("stationSvc", None, "Undock", &[], &kw).await;
+        h.call_ok(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(JITA_SYS)), PyRep::None],
+            &kw,
+        )
+        .await;
+        assert!(jita_handle.set_ball_position(ship, pos).await);
+        h.call_ok("fleetObjectHandler", None, "CreateFleet", &[], &kw).await;
+    }
+
+    // Drain any post-undock Jita spawn/activation AddBalls2 queued before filament jump.
+    h_a.call_ok("skillMgr2", None, "GetSkills", &[], &kw).await;
+    h_b.call_ok("skillMgr2", None, "GetSkills", &[], &kw).await;
+
+    // --- Pilot A ---
+    ctx.advance_secs(12);
+    let jump_a = h_a
+        .call_exchange(
+            "randomJumpMgr",
+            None,
+            "ActivateRandomJumpFilament",
+            &[PyRep::Integer(fil_a)],
+            &kw,
+        )
+        .await;
+    assert!(jump_a.result.is_ok(), "Pilot A ActivateRandomJumpFilament failed: {:?}", jump_a.result);
+    assert!(jump_a.violations.is_empty(), "Pilot A contract violations: {:?}", jump_a.violations);
+    assert!(
+        !jump_a.session_change_packets.is_empty(),
+        "Pilot A ActivateRandomJumpFilament must emit SessionChangeNotification"
+    );
+    let sc_idx_a = jump_a
+        .frames
+        .iter()
+        .position(|f| matches!(f.kind, ClientWireFrameKind::SessionChange { .. }))
+        .expect("SessionChange frame");
+    let rsp_idx_a = jump_a
+        .frames
+        .iter()
+        .position(|f| matches!(f.kind, ClientWireFrameKind::CallRsp { .. }))
+        .expect("CallRsp frame");
+    assert!(sc_idx_a < rsp_idx_a, "SessionChangeNotification must precede CallRsp (#1779)");
+    let dest_a = jump_a
+        .result
+        .as_ref()
+        .unwrap()
+        .dict_get("solarSystemID")
+        .and_then(|v| v.as_i64())
+        .expect("dest solarSystemID A") as u32;
+    assert_ne!(dest_a, JITA_SYS);
+    assert_eq!(h_a.transport().inner.session.solar_system_id, Some(dest_a));
+    assert_no_dest_ballpark_before_bind("Pilot A ActivateRandomJumpFilament", &jump_a.frames, None);
+
+    let dest_handle_a = ctx.systems.get_or_spawn(dest_a);
+    dest_handle_a.step_manual(1.0).await.expect("step dest A tick 1");
+    dest_handle_a.step_manual(1.0).await.expect("step dest A tick 2");
+    let pending_a = h_a.drain_pending_frames();
+    assert!(
+        !pending_a.iter().any(|f| matches!(f.kind, ClientWireFrameKind::DoDestinyUpdate { .. })),
+        "Pre-bind destination ticks must emit zero DoDestinyUpdate frames (#1779): {pending_a:?}"
+    );
+
+    let skills_a = h_a.call_exchange("skillMgr2", None, "GetSkills", &[], &kw).await;
+    assert!(skills_a.result.is_ok(), "Pilot A skillMgr2.GetSkills failed: {:?}", skills_a.result);
+    assert_no_dest_ballpark_before_bind("Pilot A pre-bind skillMgr2.GetSkills", &skills_a.frames, None);
+
+    let ess_a = h_a
+        .call_exchange("essMgr", None, "GetDataForClientSolarSystem", &[], &kw)
+        .await;
+    assert!(ess_a.result.is_ok(), "Pilot A essMgr failed: {:?}", ess_a.result);
+    assert_no_dest_ballpark_before_bind("Pilot A pre-bind essMgr", &ess_a.frames, None);
+
+    let bind_a = h_a
+        .call_exchange(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(dest_a)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(bind_a.result.is_ok(), "Pilot A dest beyonce.MachoBindObject failed: {:?}", bind_a.result);
+    assert!(bind_a.violations.is_empty(), "Pilot A bind contract violations: {:?}", bind_a.violations);
+    let _bid_a = extract_bound_id_from_wire_rep(bind_a.result.as_ref().unwrap())
+        .expect("Pilot A dest beyonce bound id");
+    assert_single_valid_set_state("Pilot A dest beyonce.MachoBindObject", &bind_a, ship_a, dest_a);
+
+    let gf_after_bind_a = h_a.call_exchange("beyonce", None, "GetFormations", &[], &kw).await;
+    assert!(gf_after_bind_a.result.is_ok());
+    assert_no_dest_ballpark_before_bind(
+        "Pilot A GetFormations after MachoBindObject",
+        &gf_after_bind_a.frames,
+        None,
+    );
+
+    // --- Pilot B (V24 ballpark init via GetFormations before MachoBindObject) ---
+    ctx.advance_secs(12);
+    let jump_b = h_b
+        .call_exchange(
+            "randomJumpMgr",
+            None,
+            "ActivateRandomJumpFilament",
+            &[PyRep::Integer(fil_b)],
+            &kw,
+        )
+        .await;
+    assert!(jump_b.result.is_ok(), "Pilot B ActivateRandomJumpFilament failed: {:?}", jump_b.result);
+    assert_no_dest_ballpark_before_bind("Pilot B ActivateRandomJumpFilament", &jump_b.frames, Some(1));
+    let dest_b = jump_b
+        .result
+        .as_ref()
+        .unwrap()
+        .dict_get("solarSystemID")
+        .and_then(|v| v.as_i64())
+        .expect("dest solarSystemID B") as u32;
+    assert_ne!(dest_b, JITA_SYS);
+
+    let dest_handle_b = ctx.systems.get_or_spawn(dest_b);
+    dest_handle_b.step_manual(1.0).await.expect("step dest B tick");
+    let ess_b = h_b
+        .call_exchange("essMgr", None, "GetDataForClientSolarSystem", &[], &kw)
+        .await;
+    assert!(ess_b.result.is_ok());
+    assert_no_dest_ballpark_before_bind("Pilot B pre-bind essMgr", &ess_b.frames, None);
+
+    let gf_b = h_b.call_exchange("beyonce", None, "GetFormations", &[], &kw).await;
+    assert!(gf_b.result.is_ok(), "Pilot B beyonce.GetFormations failed: {:?}", gf_b.result);
+    assert_single_valid_set_state("Pilot B beyonce.GetFormations", &gf_b, ship_b, dest_b);
+
+    let bind_b = h_b
+        .call_exchange(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(dest_b)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(bind_b.result.is_ok(), "Pilot B MachoBindObject after GetFormations failed");
+    assert_no_dest_ballpark_before_bind(
+        "Pilot B MachoBindObject after GetFormations",
+        &bind_b.frames,
+        None,
+    );
+}
+
+#[tokio::test]
 async fn test_navigation_flight_approach_orbit_and_keep_at_range() {
     // parity: feat:navigation.approach
     // parity: feat:navigation.orbit

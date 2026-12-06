@@ -880,6 +880,22 @@ async fn handle_random_jump_filament(
     }
     let (old_const, old_reg) = ctx.sde.solar_systems.get(&old_sys).map(|s| (s.constellation_id, s.region_id)).unwrap_or((0, 0));
     let pvp_until = now_unix.saturating_add(crate::sp6_lifecycle::PVP_TIMER_SECS);
+    // Execute caller session transition (and advance scene_epoch / invalidate source-system bindings)
+    // before spawning destination balls or emitting destination notifications/timers, and defer
+    // `SetState` until the client transitions scenes and calls `beyonce.MachoBindObject` /
+    // `UpdateStateRequest` (#1779).
+    let _ = ctx.execute_session_transition_sync(
+        Some(session),
+        crate::router::SessionTransitionSpec::for_kind(
+            char_id,
+            crate::router::TransitionKind::JumpSystem { solar_system_id: dest_sys_id },
+            "filament_jump",
+        )
+        .with_apply_db(false)
+        .with_cleanup_departing_space(false)
+        .with_sync_local_chat(false)
+        .with_emit_on_session_changed(false),
+    );
     for (j_idx, (p_char, p_ship, taken)) in jumpers.into_iter().enumerate() {
         let prev_cs = taken.combat_state;
         let mut b = taken.ball;
@@ -906,7 +922,10 @@ async fn handle_random_jump_filament(
             .spawn_ball_with_meta(b, combat_state, slim_meta)
             .await
             .unwrap_or(0);
-        let _ = new_handle.push_set_state(p_ship).await;
+        // Do NOT call `new_handle.push_set_state(p_ship)` here (#1779): pre-queued `SetState`
+        // causes pre-bind RPCs (such as `beyonce.GetFormations`) during the client's system-change
+        // scene transition to flush `SetState`/`DoBallsAdded_` while `sceneManager` has no scene,
+        // raising `None.SendMessageToItem` in `spaceMgr.LoadObject`.
         crate::services::space_destiny::record_session_change_timer(
             ctx,
             p_char,
@@ -963,19 +982,6 @@ async fn handle_random_jump_filament(
             );
         }
     }
-
-    let _ = ctx.execute_session_transition_sync(
-        Some(session),
-        crate::router::SessionTransitionSpec::for_kind(
-            char_id,
-            crate::router::TransitionKind::JumpSystem { solar_system_id: dest_sys_id },
-            "filament_jump",
-        )
-        .with_apply_db(false)
-        .with_cleanup_departing_space(false)
-        .with_sync_local_chat(false)
-        .with_emit_on_session_changed(false),
-    );
 
     let new_beyonce_id = ctx.bind_object(session, BEYONCE_SVC, dest_sys_id as i64)?;
     let _ = crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(

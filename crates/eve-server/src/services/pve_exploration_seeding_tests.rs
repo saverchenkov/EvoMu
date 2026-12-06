@@ -849,3 +849,107 @@ async fn reseed_preserves_active_non_expedition_sites_without_prefix_sniffing_or
         assert!(!sites.iter().any(|s| s.site_id == "CUSTOM-EXPIRED"), "expired sites pruned on re-seed");
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kspace_and_wh_seeded_hackable_containers_persist_positions_spawn_balls_and_rehydrate_gh1777() {
+    use crate::services::pve_exploration_seeding::ensure_system_pve_sites_seeded;
+    use crate::system_actor::SessionArrivalWakeReason;
+
+    let sde = shared_sde();
+    let t0 = 1_776_600_000_u64;
+    // Test both Jita highsec (30_000_142) and a standard wormhole system (31_000_005).
+    for (conn_id, sys_id) in [(801_u64, 30_000_142_u32), (802_u64, 31_000_005_u32)] {
+        let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, conn_id, sys_id, 90_000_001, 100_000_001);
+        let sys_h = ctx.systems.get_handle(sys_id).expect("system handle");
+
+        ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+        let sites_with_cans: Vec<(String, String, [f64; 3], Vec<i64>)> = read_pve_exploration_reg(&ctx, |reg| {
+            reg.sites_by_system
+                .get(&sys_id)
+                .expect("seeded sites")
+                .iter()
+                .filter(|s| !s.hackable_can_ids.is_empty())
+                .map(|s| (s.site_id.clone(), s.site_category.clone(), s.position, s.hackable_can_ids.clone()))
+                .collect()
+        });
+        assert!(!sites_with_cans.is_empty(), "sys {sys_id} must seed hackable exploration sites");
+
+        let mut expected_cans = Vec::new();
+        for (site_id, cat, site_pos, can_ids) in &sites_with_cans {
+            assert_eq!(can_ids.len(), 3, "{sys_id}/{site_id} ({cat}) must allocate 3 hackable cans");
+            let site_v = DVec3::from_array(*site_pos);
+            let mut positions = Vec::with_capacity(can_ids.len());
+            for &cid in can_ids {
+                let (item, pos) = ctx.db.with_snapshot(|snap| {
+                    (
+                        snap.items.get(&cid).cloned(),
+                        snap.item_positions.get(&cid).copied(),
+                    )
+                });
+                let item = item.unwrap_or_else(|| panic!("sys {sys_id} missing DB item for can {cid} ({site_id})"));
+                assert_eq!(item.location_id, i64::from(sys_id));
+                let pos = pos.unwrap_or_else(|| panic!("sys {sys_id} missing item_positions for can {cid} ({site_id})"));
+                let pos_v = DVec3::from_array(pos);
+                let dist_to_site = pos_v.distance(site_v);
+                assert!(
+                    (100.0..=3_000.0).contains(&dist_to_site),
+                    "can {cid} in {site_id} must cluster around site pos (dist={dist_to_site}m)"
+                );
+                for prev in &positions {
+                    assert!(
+                        pos_v.distance(*prev) >= 500.0,
+                        "cans in {site_id} must have distinct clustered coordinates"
+                    );
+                }
+                positions.push(pos_v);
+
+                let (_, ball) = sys_h
+                    .get_ball_snapshot(cid)
+                    .await
+                    .expect("ball query")
+                    .unwrap_or_else(|| panic!("sys {sys_id} missing live Ballpark ball for can {cid} ({site_id})"));
+                assert_eq!(ball.type_id, item.type_id);
+                assert_eq!(ball.mode, MovementMode::Stop);
+                assert_eq!(ball.position, pos_v);
+
+                let (group_id, category_id, is_hib_block) = sys_h
+                    .test_with_ballpark_async(move |bp| {
+                        let meta = eve_destiny::wire::resolve_slim_item_meta(Some(bp), &ball);
+                        (meta.group_id, meta.category_id, bp.is_hibernation_blocking_ball(cid))
+                    })
+                    .await;
+                assert_ne!(category_id, 11, "can {cid} must never fall back to NPC category 11");
+                assert!(group_id > 0 && category_id > 0, "can {cid} must have valid slim type metadata");
+                assert!(!is_hib_block, "can {cid} must not block empty-system hibernation");
+
+                expected_cans.push((cid, item.type_id, pos_v));
+            }
+        }
+
+        // Remove temporary pilot ship so we can test hibernation + zero-DB-write reactivation.
+        let _ = sys_h.remove_ball(100_000_001).await;
+        let _ = sys_h.step_manual(1.0).await;
+        assert!(sys_h.is_hibernated(), "seeded hackable cans must leave empty sys {sys_id} hibernated");
+        assert!(ctx.systems.stop_system(sys_id).await);
+
+        let (ep0, cm0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+        let h_re = ctx
+            .systems
+            .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+            .await
+            .expect("reactivate seeded exploration system");
+        assert_eq!(ctx.db.state_epoch(), ep0, "rehydration must perform 0 DB writes");
+        assert_eq!(ctx.db.tx_commit_count(), cm0, "rehydration must perform 0 DB writes");
+
+        for (cid, tid, expected_pos) in expected_cans {
+            let (_, ball) = h_re
+                .get_ball_snapshot(cid)
+                .await
+                .expect("rehydrated ball query")
+                .unwrap_or_else(|| panic!("sys {sys_id} missing rehydrated Ballpark ball for can {cid}"));
+            assert_eq!(ball.type_id, tid);
+            assert_eq!(ball.position, expected_pos);
+        }
+    }
+}

@@ -258,6 +258,57 @@ fn make_can_record(can_id: ItemId, type_id: TypeId, solar_system_id: SolarSystem
     }
 }
 
+/// Deterministic clustered container offsets around a signature warp-in point (`#1777`).
+/// Keeps all 3 cans separated on grid while staying within T1/T2 analyzer `maxRange` (`<= 5 km`).
+pub(crate) fn clustered_can_position(site_pos: [f64; 3], index: usize) -> [f64; 3] {
+    const OFFSETS: [[f64; 3]; 3] = [
+        [1_500.0, 0.0, 0.0],
+        [-1_200.0, 1_400.0, 400.0],
+        [200.0, -1_500.0, -1_200.0],
+    ];
+    let off = OFFSETS[index % OFFSETS.len()];
+    [
+        site_pos[0] + off[0],
+        site_pos[1] + off[1],
+        site_pos[2] + off[2],
+    ]
+}
+
+/// Builds the stationary non-hibernation-blocking ballpark [`Ball`] for a seeded exploration container.
+pub(crate) fn build_hackable_can_ball(can_id: i64, type_id: TypeId, pos: [f64; 3]) -> Ball {
+    Ball {
+        id: can_id,
+        type_id,
+        position: DVec3::from_array(pos),
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 50_000.0,
+        radius: 30.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    }
+}
+
+/// Builds `(Ball, CombatState, SlimItemMeta)` for a hackable exploration container (`21740`/`21741`).
+pub(crate) fn build_hackable_can_ball_and_meta(
+    sde: &SdeRegistry,
+    can_id: i64,
+    type_id: TypeId,
+    pos: [f64; 3],
+) -> (Ball, CombatState, SlimItemMeta) {
+    let ball = build_hackable_can_ball(can_id, type_id, pos);
+    let mut meta = build_default_slim_meta_from_sde(sde, type_id);
+    // Relic container type 21741 may be absent from pruned client SDE exports; use RelicContainer
+    // (group 716, category 2 Celestial) rather than (0, 0) or category 11 NPC fallback.
+    if meta.category_id == 0 && type_id == 21_741 {
+        meta.group_id = 716;
+        meta.category_id = 2;
+        meta.name.get_or_insert_with(|| "Relic Container".to_string());
+    }
+    (ball, CombatState::default(), meta)
+}
+
 const EXPLORATION_SEED_INFLIGHT_SLOT_KEY: &str = "pve_exploration_system_seeding_inflight";
 
 struct ExplorationSeedInflightSlot {
@@ -647,6 +698,7 @@ fn commit_kspace_or_wh_exploration_db(
         let mut new_anoms = Vec::new();
         let mut new_sigs = Vec::new();
         let mut cans_to_insert = Vec::new();
+        let mut can_spawns: Vec<(i64, TypeId, [f64; 3])> = Vec::new();
         let mut balls_to_spawn = Vec::new();
         let mut sleeper_waves = Vec::new();
 
@@ -853,8 +905,11 @@ fn commit_kspace_or_wh_exploration_db(
             }
             let site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
             let can_ids: Vec<i64> = (0..3).map(|_| snap.alloc_entity_id()).collect();
-            for &cid in &can_ids {
+            for (idx, &cid) in can_ids.iter().enumerate() {
+                let can_pos = clustered_can_position(spec.pos, idx);
                 cans_to_insert.push(make_can_record(cid, spec.can_tid, solar_system_id));
+                can_spawns.push((cid, spec.can_tid, can_pos));
+                balls_to_spawn.push(build_hackable_can_ball(cid, spec.can_tid, can_pos));
             }
             let guard_ids: Vec<i64> = if let (true, Some(wh_c)) = (spec.has_guards, plan.wh_class)
             {
@@ -941,6 +996,9 @@ fn commit_kspace_or_wh_exploration_db(
         }
         for item in cans_to_insert {
             snap.items.insert(item.item_id, item);
+        }
+        for (cid, _, can_pos) in can_spawns {
+            snap.item_positions.insert(cid, can_pos);
         }
 
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
@@ -1105,6 +1163,10 @@ fn build_ball_meta_from_sde(
     ball_type_id: TypeId,
     solar_system_id: SolarSystemId,
 ) -> (CombatState, SlimItemMeta) {
+    if matches!(ball_type_id, 21_740 | 21_741) {
+        let (_, cs, meta) = build_hackable_can_ball_and_meta(sde, 0, ball_type_id, [0.0; 3]);
+        return (cs, meta);
+    }
     let cs = build_type_combat_state_from_sde(sde, ball_type_id);
     let default_fac = crate::combat::npc_ai::regional_pirate_faction_id_for_sde(sde, solar_system_id);
     let ty = sde.types.get(&ball_type_id);
@@ -1874,22 +1936,8 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
     }
     for (cid, tid, pos) in can_balls {
         if !target.has_ball(cid) {
-            target.spawn_ball_with_meta(
-                Ball {
-                    id: cid,
-                    type_id: tid,
-                    position: DVec3::from_array(pos),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 50_000.0,
-                    radius: 30.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                CombatState::default(),
-                build_default_slim_meta_from_sde(sde, tid),
-            );
+            let (ball, cs, meta) = build_hackable_can_ball_and_meta(sde, cid, tid, pos);
+            target.spawn_ball_with_meta(ball, cs, meta);
         }
     }
     spawn_dungeon_gate_and_object_balls(target, sde, dsg_gates, dsg_objs);

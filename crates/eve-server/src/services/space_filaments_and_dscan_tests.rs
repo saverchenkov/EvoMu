@@ -276,7 +276,7 @@ async fn fleet_beacon_jump_rejects_highsec_and_non_fleet_targets() {
 }
 
 #[tokio::test]
-async fn random_jump_filament_queues_set_state_and_valid_nullsec_ess_slim_items() {
+async fn random_jump_filament_defers_set_state_until_bind_and_keeps_valid_ess_slim_items() {
     let mut ctx = test_ctx();
     let cur_sys = 30_000_142_u32;
     let char_id = 95_601_i64;
@@ -361,20 +361,23 @@ async fn random_jump_filament_queues_set_state_and_valid_nullsec_ess_slim_items(
         .get("solarSystemID")
         .and_then(|v| v.as_i64())
         .expect("destination system id") as u32;
+    let dest_beyonce_id = kv
+        .get("beyonceBoundID")
+        .and_then(|v| v.as_i64())
+        .expect("destination beyonceBoundID") as u64;
     assert_ne!(dest_sys, cur_sys);
     let dest_h = ctx.systems.get_or_spawn(dest_sys);
 
-    // 1. Destination ballpark must immediately have `SetState` queued at index 0 for the jumped ship
+    // 1. Destination ballpark must NOT pre-queue `SetState` before destination scene/ballpark bind (#1779)
     let (_tick, obs_evs, _updates) = dest_h
         .drain_observer_updates(ship_id)
         .await
         .expect("drain observer updates");
     assert!(
-        matches!(
-            obs_evs.first(),
-            Some(eve_destiny::DestinyEvent::SetState { observer_ball_id }) if *observer_ball_id == ship_id
-        ),
-        "expected SetState at index 0 immediately after ActivateRandomJumpFilament, got {obs_evs:?}"
+        !obs_evs
+            .iter()
+            .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. })),
+        "ActivateRandomJumpFilament must defer SetState until beyonce.MachoBindObject / UpdateStateRequest (#1779), got {obs_evs:?}"
     );
     assert!(
         ctx.db
@@ -396,6 +399,33 @@ async fn random_jump_filament_queues_set_state_and_valid_nullsec_ess_slim_items(
     .await
     .expect("essMgr handled")
     .expect("essMgr ok");
+
+    // 3. Explicit beyonce.UpdateStateRequest delivers SetState cleanly once client is ready
+    let bound_entry = ctx.bound_objects.read().unwrap().get(&dest_beyonce_id).cloned();
+    assert!(bound_entry.is_some(), "expected bound destination beyonce entry");
+    let _ = crate::services::space_destiny::handle(
+        &ctx,
+        &mut sess,
+        bound_entry.as_ref(),
+        "beyonce",
+        "UpdateStateRequest",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("UpdateStateRequest handled")
+    .expect("UpdateStateRequest ok");
+    let (_upd_tick, upd_evs, _upd_updates) = dest_h
+        .drain_observer_updates(ship_id)
+        .await
+        .expect("drain observer updates after UpdateStateRequest");
+    assert!(
+        matches!(
+            upd_evs.first(),
+            Some(eve_destiny::DestinyEvent::SetState { observer_ball_id }) if *observer_ball_id == ship_id
+        ),
+        "expected SetState at index 0 after UpdateStateRequest, got {upd_evs:?}"
+    );
 
     let dest_sys_i64 = i64::from(dest_sys);
     let visible_slims: Vec<(i64, bool, i64, i64, i64, String)> = dest_h
@@ -437,4 +467,310 @@ async fn random_jump_filament_queues_set_state_and_valid_nullsec_ess_slim_items(
 
     let (_st_tick, set_state_rep, _up) = dest_h.get_set_state(ship_id).await.expect("get_set_state");
     assert!(matches!(set_state_rep, PyRep::KeyVal(_)));
+}
+
+fn destiny_frame_action_names(frames: &[crate::outbound_sequencer::OutFrame]) -> Vec<String> {
+    let mut names = Vec::new();
+    for frame in frames {
+        if let crate::outbound_sequencer::OutFrame::DoDestinyUpdate { updates, .. } = frame {
+            if let PyRep::List(entries) = updates {
+                for entry in entries {
+                    if let PyRep::Tuple(outer) = entry {
+                        if let Some(PyRep::Tuple(action)) = outer.get(1) {
+                            if let Some(name) = action.first().and_then(|v| v.as_str()) {
+                                names.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+#[tokio::test]
+async fn activate_random_jump_filament_defers_set_state_across_pre_bind_rpcs_gh1779() {
+    use crate::outbound_sequencer::{DestinyStream, OutFrame};
+    use crate::router::client_wire::ClientWireSession;
+
+    let mut ctx = test_ctx();
+    let cur_sys = 30_000_142_u32;
+    let char_1 = 95_701_i64;
+    let char_2 = 95_702_i64;
+    let ship_1 = 77_701_i64;
+    let ship_2 = 77_702_i64;
+    let filament_tid = 53_977_u32;
+    clone_type_with(
+        &mut ctx.sde,
+        58958,
+        filament_tid,
+        4041,
+        30,
+        0.1,
+        0.0,
+        &[(3025, 4041.0), (2832, 5.0)],
+    );
+
+    let fil_item_id = ctx.db.with_mut_snapshot(|snap| {
+        let tmpl = snap.characters.values().next().cloned().expect("demo char");
+        for (idx, (cid, sid)) in [(char_1, ship_1), (char_2, ship_2)].into_iter().enumerate() {
+            let mut ch = tmpl.clone();
+            ch.character_id = cid;
+            ch.user_id = 95_700_u64 + idx as u64;
+            ch.name = format!("FilWirePilot{idx}");
+            ch.solar_system_id = cur_sys;
+            ch.active_ship_id = sid;
+            ch.station_id = None;
+            ch.structure_id = None;
+            snap.characters.insert(cid, ch);
+            snap.accounts.insert(
+                format!("filwire{idx}"),
+                eve_db::AccountRecord {
+                    user_id: 95_700_u64 + idx as u64,
+                    username: format!("filwire{idx}"),
+                    password_token: String::new(),
+                    role: eve_machonet::service_roles::ROLE_PLAYER_DEFAULT,
+                    ..Default::default()
+                },
+            );
+            put_item(
+                snap,
+                sid,
+                588,
+                cid,
+                i64::from(cur_sys),
+                InventoryFlag::Hangar,
+                1,
+                true,
+            );
+        }
+        snap.fleets.insert(
+            7701,
+            FleetRecord {
+                fleet_id: 7701,
+                boss_id: char_1,
+                members: vec![char_1, char_2],
+                wings: vec![],
+                squads: vec![],
+                free_move: true,
+                is_registered: false,
+                ..Default::default()
+            },
+        );
+        put_item(
+            snap,
+            77_703,
+            filament_tid,
+            char_1,
+            ship_1,
+            InventoryFlag::Cargo,
+            1,
+            false,
+        )
+    });
+
+    let now_u = ctx.now_unix_secs();
+    ctx.db
+        .acquire_online_lock(95_700, 95_711, Some(char_1), true, now_u)
+        .expect("online lock 1");
+    ctx.db
+        .acquire_online_lock(95_701, 95_712, Some(char_2), true, now_u)
+        .expect("online lock 2");
+
+    let cur_h = ctx.systems.get_or_spawn(cur_sys);
+    spawn_ship(
+        &cur_h,
+        ship_1,
+        588,
+        25,
+        6,
+        DVec3::new(1.5e13, -2.1e13, 0.9e13),
+        DVec3::ZERO,
+        false,
+    )
+    .await;
+    spawn_ship(
+        &cur_h,
+        ship_2,
+        588,
+        25,
+        6,
+        DVec3::new(1.5e13 + 500.0, -2.1e13, 0.9e13),
+        DVec3::ZERO,
+        false,
+    )
+    .await;
+
+    let mut s1 = make_session(char_1, 98_000_001, Some(cur_sys), Some(ship_1));
+    s1.session_id = 95_711;
+    s1.user_id = Some(95_700);
+    let mut s2 = make_session(char_2, 98_000_001, Some(cur_sys), Some(ship_2));
+    s2.session_id = 95_712;
+    s2.user_id = Some(95_701);
+
+    let kw = HashMap::new();
+    let mut w1 = ClientWireSession::from_session(&ctx, s1);
+    let mut w2 = ClientWireSession::from_session(&ctx, s2);
+    // Bring both sessions into Live ballpark streams in Jita before activating the filament.
+    let init1 = w1
+        .call_wire(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(cur_sys)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(init1.rpc_result.is_ok());
+    let init2 = w2
+        .call_wire(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(cur_sys)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(init2.rpc_result.is_ok());
+    assert!(matches!(w1.wire_state.destiny, DestinyStream::Live { .. }));
+    assert!(matches!(w2.wire_state.destiny, DestinyStream::Live { .. }));
+
+    // 1. Activate Needlejack filament on wire: must emit SessionChangeNotification before CallRsp
+    //    and zero destination SetState / AddBalls* frames while the client transitions scenes.
+    let jump_out = w1
+        .call_wire(
+            "randomJumpMgr",
+            None,
+            "ActivateRandomJumpFilament",
+            &[PyRep::Integer(fil_item_id)],
+            &kw,
+        )
+        .await;
+    assert!(jump_out.marshal_errors.is_empty(), "{:?}", jump_out.marshal_errors);
+    let jump_kv = jump_out
+        .rpc_result
+        .as_ref()
+        .expect("ActivateRandomJumpFilament must succeed");
+    let dest_sys = jump_kv
+        .dict_get("solarSystemID")
+        .and_then(|v| v.as_i64())
+        .expect("solarSystemID") as u32;
+    assert_ne!(dest_sys, cur_sys);
+    assert_eq!(w1.session.solar_system_id, Some(dest_sys));
+    assert!(
+        matches!(
+            w1.wire_state.destiny,
+            DestinyStream::Detached | DestinyStream::AwaitingSetState { .. }
+        ),
+        "caller wire destiny stream must not be Live before destination SetState (#1779): {:?}",
+        w1.wire_state.destiny
+    );
+    let sess_chg_idx = jump_out
+        .out_frames
+        .iter()
+        .position(|f| matches!(f, OutFrame::SessionChange { .. }))
+        .expect("SessionChange frame missing on ActivateRandomJumpFilament");
+    let rsp_idx = jump_out
+        .out_frames
+        .iter()
+        .position(|f| matches!(f, OutFrame::CallRsp { .. }))
+        .expect("CallRsp frame missing on ActivateRandomJumpFilament");
+    assert!(sess_chg_idx < rsp_idx, "SessionChange must precede CallRsp");
+    assert!(
+        !jump_out
+            .out_frames
+            .iter()
+            .any(|f| matches!(f, OutFrame::DoDestinyUpdate { has_set_state: true, .. })),
+        "ActivateRandomJumpFilament must not emit destination SetState inline: {:?}",
+        jump_out.out_frames
+    );
+    let jump_actions = destiny_frame_action_names(&jump_out.out_frames);
+    assert!(
+        !jump_actions
+            .iter()
+            .any(|a| matches!(a.as_str(), "SetState" | "AddBall" | "AddBalls" | "AddBalls2")),
+        "ActivateRandomJumpFilament must not leak SetState/AddBalls before scene switch: {jump_actions:?}"
+    );
+
+    // 2. Step destination system ticks and issue pre-bind RPCs (`beyonce.GetFormations`,
+    //    `essMgr.GetDataForClientSolarSystem`) for both caller and fleetmate BEFORE calling
+    //    `beyonce.MachoBindObject(dest_sys)` — zero SetState or AddBalls* may leak before bind!
+    let dest_h = ctx.systems.get_or_spawn(dest_sys);
+    dest_h.step_manual(1.0).await.expect("step dest system tick 1");
+    dest_h.step_manual(1.0).await.expect("step dest system tick 2");
+
+    let (w1_tick_frames, _) = w1.drain_pending_frames();
+    let (w2_tick_frames, _) = w2.drain_pending_frames();
+    assert!(
+        !w1_tick_frames
+            .iter()
+            .chain(w2_tick_frames.iter())
+            .any(|f| matches!(f, OutFrame::DoDestinyUpdate { .. })),
+        "Pre-bind destination ticks must not emit DoDestinyUpdate before MachoBindObject (#1779): w1={w1_tick_frames:?} w2={w2_tick_frames:?}"
+    );
+    assert_eq!(w2.session.solar_system_id, Some(dest_sys));
+
+    let ess1 = w1
+        .call_wire("essMgr", None, "GetDataForClientSolarSystem", &[], &kw)
+        .await;
+    assert!(ess1.rpc_result.is_ok(), "essMgr failed: {:?}", ess1.rpc_result);
+    let ess1_actions = destiny_frame_action_names(&ess1.out_frames);
+    assert!(
+        !ess1_actions
+            .iter()
+            .any(|a| matches!(a.as_str(), "SetState" | "AddBall" | "AddBalls" | "AddBalls2")),
+        "Pre-bind essMgr query must not emit SetState/AddBalls (#1779): {ess1_actions:?}"
+    );
+
+    let ess2 = w2
+        .call_wire("essMgr", None, "GetDataForClientSolarSystem", &[], &kw)
+        .await;
+    assert!(ess2.rpc_result.is_ok(), "fleetmate essMgr failed: {:?}", ess2.rpc_result);
+    let ess2_actions = destiny_frame_action_names(&ess2.out_frames);
+    assert!(
+        !ess2_actions
+            .iter()
+            .any(|a| matches!(a.as_str(), "SetState" | "AddBall" | "AddBalls" | "AddBalls2")),
+        "Fleetmate pre-bind essMgr query must not emit SetState/AddBalls (#1779): {ess2_actions:?}"
+    );
+
+    // 3. Destination `beyonce.MachoBindObject` delivers SetState cleanly once client scene is ready.
+    let bind1 = w1
+        .call_wire(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(dest_sys)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(bind1.rpc_result.is_ok());
+    assert!(bind1.marshal_errors.is_empty(), "{:?}", bind1.marshal_errors);
+    let bind1_actions = destiny_frame_action_names(&bind1.out_frames);
+    assert_eq!(
+        bind1_actions.first().map(String::as_str),
+        Some("SetState"),
+        "Destination beyonce.MachoBindObject must emit SetState at index 0: {bind1_actions:?}"
+    );
+    assert!(matches!(w1.wire_state.destiny, DestinyStream::Live { .. }));
+
+    let bind2 = w2
+        .call_wire(
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(dest_sys)), PyRep::None],
+            &kw,
+        )
+        .await;
+    assert!(bind2.rpc_result.is_ok());
+    assert!(bind2.marshal_errors.is_empty(), "{:?}", bind2.marshal_errors);
+    let bind2_actions = destiny_frame_action_names(&bind2.out_frames);
+    assert_eq!(
+        bind2_actions.first().map(String::as_str),
+        Some("SetState"),
+        "Fleetmate destination beyonce.MachoBindObject must emit SetState at index 0: {bind2_actions:?}"
+    );
+    assert!(matches!(w2.wire_state.destiny, DestinyStream::Live { .. }));
 }

@@ -654,7 +654,15 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
     })
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+struct SpecialWhCommitResult {
+    added_anoms: Vec<CosmicAnomalyRecord>,
+    added_sigs: Vec<CosmicSignatureRecord>,
+    ast_balls: Vec<(i64, TypeId, i64, [f64; 3], f64)>,
+    can_balls: Vec<(i64, TypeId, [f64; 3])>,
+    sleeper_waves: Vec<crate::services::pve_exploration_sites::PreparedSleeperWavePlan>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_special_wh_plan_db(
     db: &Arc<WorldRepository>,
     sde: &SdeRegistry,
@@ -667,12 +675,7 @@ fn commit_special_wh_plan_db(
     pre_built_anoms: Vec<CosmicAnomalyRecord>,
     pre_built_sites: Vec<PveSiteInstance>,
     pre_built_site_id_keys: Vec<String>,
-) -> Option<(
-    Vec<CosmicAnomalyRecord>,
-    Vec<CosmicSignatureRecord>,
-    Vec<(i64, TypeId, i64, [f64; 3], f64)>,
-    Vec<crate::services::pve_exploration_sites::PreparedSleeperWavePlan>,
-)> {
+) -> Option<SpecialWhCommitResult> {
     with_pve_exploration_reg_snap_db(db, now, |reg, snap| {
         if reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
             return None;
@@ -684,6 +687,7 @@ fn commit_special_wh_plan_db(
         let mut new_anoms = pre_built_anoms;
         let mut new_sigs = Vec::new();
         let mut cans_to_insert = Vec::new();
+        let mut can_balls: Vec<(i64, TypeId, [f64; 3])> = Vec::new();
         let mut sleeper_waves = Vec::with_capacity(combat_specs.len() + sig_specs.len());
 
         for spec in combat_specs {
@@ -747,7 +751,11 @@ fn commit_special_wh_plan_db(
             let guard_ids = wave_plan.npc_ids.clone();
             sleeper_waves.push(wave_plan);
             let can_ids: Vec<i64> = (0..3).map(|_| snap.alloc_entity_id()).collect();
-            for &cid in &can_ids {
+            for (idx, &cid) in can_ids.iter().enumerate() {
+                let can_pos = crate::services::pve_exploration_seeding::clustered_can_position(
+                    spec.pos,
+                    idx,
+                );
                 cans_to_insert.push(InventoryItemRecord {
                     item_id: cid,
                     type_id: spec.can_tid,
@@ -758,6 +766,7 @@ fn commit_special_wh_plan_db(
                     singleton: true,
                     ..Default::default()
                 });
+                can_balls.push((cid, spec.can_tid, can_pos));
             }
             new_sigs.push(make_wh_pve_sig(
                 spec.sig_id.clone(),
@@ -816,6 +825,9 @@ fn commit_special_wh_plan_db(
         for item in cans_to_insert {
             snap.items.insert(item.item_id, item);
         }
+        for &(cid, _, can_pos) in &can_balls {
+            snap.item_positions.insert(cid, can_pos);
+        }
         let mut ast_balls = Vec::with_capacity(resource_asteroids.len());
         for (tid, qty, apos, rad) in resource_asteroids {
             let aid = snap.alloc_entity_id();
@@ -845,7 +857,13 @@ fn commit_special_wh_plan_db(
             reg.site_instance_ids.entry(sid).or_insert(inst_id);
         }
 
-        Some((added_a, added_s, ast_balls, sleeper_waves))
+        Some(SpecialWhCommitResult {
+            added_anoms: added_a,
+            added_sigs: added_s,
+            ast_balls,
+            can_balls,
+            sleeper_waves,
+        })
     })
 }
 
@@ -929,7 +947,13 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation_locked(
         return true;
     }
 
-    if let Some((added_anoms, added_sigs, spawned_ast_balls, sleeper_waves)) =
+    if let Some(SpecialWhCommitResult {
+        added_anoms,
+        added_sigs,
+        ast_balls: spawned_ast_balls,
+        can_balls: spawned_can_balls,
+        sleeper_waves,
+    }) =
         commit_special_wh_plan_db(
             db,
             sde.as_ref(),
@@ -948,6 +972,15 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation_locked(
             let (ast, ball) =
                 build_shattered_asteroid_ball_and_state(sde, aid, tid, qty, apos, rad);
             target.spawn_asteroid(ast, ball);
+        }
+        for (cid, tid, cpos) in spawned_can_balls {
+            if !target.has_ball(cid) {
+                let (ball, cs, meta) =
+                    crate::services::pve_exploration_seeding::build_hackable_can_ball_and_meta(
+                        sde, cid, tid, cpos,
+                    );
+                target.spawn_ball_with_meta(ball, cs, meta);
+            }
         }
         crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_activation(
             target,
@@ -1001,7 +1034,13 @@ pub(crate) async fn seed_special_wormhole_pve_sites_locked(
         return true;
     }
 
-    if let Some((added_anoms, added_sigs, spawned_ast_balls, sleeper_waves)) =
+    if let Some(SpecialWhCommitResult {
+        added_anoms,
+        added_sigs,
+        ast_balls: spawned_ast_balls,
+        can_balls: spawned_can_balls,
+        sleeper_waves,
+    }) =
         commit_special_wh_plan_db(
             &ctx.db,
             &ctx.sde,
@@ -1021,6 +1060,13 @@ pub(crate) async fn seed_special_wormhole_pve_sites_locked(
                 let (ast, ball) =
                     build_shattered_asteroid_ball_and_state(&ctx.sde, aid, tid, qty, apos, rad);
                 let _ = sys_handle.spawn_asteroid(ast, ball).await;
+            }
+            for (cid, tid, cpos) in spawned_can_balls {
+                let (ball, cs, meta) =
+                    crate::services::pve_exploration_seeding::build_hackable_can_ball_and_meta(
+                        &ctx.sde, cid, tid, cpos,
+                    );
+                let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
             }
         }
         crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_system(
