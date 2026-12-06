@@ -37,6 +37,9 @@ except Exception:
 
 _STARTED = False
 _FLIGHT_RECORDER = []
+_FLIGHT_RECORDER_MAX_LEN = 1200
+_FLIGHT_RECORDER_TRIM_TO = 1000
+_MAX_STEP_MACHO_CALLS = 500
 _FLIGHT_SEQ = 0
 _CONSUMED_FLIGHT_ERR_SEQ = 0
 _LAST_OBSERVED_SEQ = 0
@@ -343,8 +346,8 @@ def _record_flight(kind, service, method, args_summary, status, duration_ms, err
     if san_kw:
         entry["kwargs"] = san_kw
     _FLIGHT_RECORDER.append(entry)
-    if len(_FLIGHT_RECORDER) > 150:
-        del _FLIGHT_RECORDER[:-120]
+    if len(_FLIGHT_RECORDER) > _FLIGHT_RECORDER_MAX_LEN:
+        del _FLIGHT_RECORDER[:-_FLIGHT_RECORDER_TRIM_TO]
 
 
 def _get_uicore():
@@ -13657,7 +13660,7 @@ def _execute_action(sm, action):
     result["sim_time_injection_count"] = int(sim_info.get("sim_time_injection_count", 0) or 0)
     result["sim_time_injections"] = list(sim_info.get("sim_time_injections") or [])
     result["flight_recorder"] = {
-        "macho_calls": new_flights[-80:],
+        "macho_calls": new_flights[-_MAX_STEP_MACHO_CALLS:],
         "macho_exceptions": macho_excs,
         "quasar_errors": quasar_errs,
         "log_exceptions": new_log_excs[-10:],
@@ -13876,7 +13879,7 @@ class PlaytesterRpcServer(object):
             globals()["_LAST_SNAPSHOT_TS"] = time.time()
             gt = _collect_hook_guard_telemetry(0, advance_cursor=True)
             boot_fr = {
-                "macho_calls": list(_FLIGHT_RECORDER[-80:]),
+                "macho_calls": list(_FLIGHT_RECORDER[-_MAX_STEP_MACHO_CALLS:]),
                 "scatters_observed": [s.get("event") for s in _RECENT_SCATTERS[-60:]],
                 "guard_hits": gt["guard_hits"],
                 "guard_summary": gt["cumulative_summary"],
@@ -13910,7 +13913,7 @@ class PlaytesterRpcServer(object):
             since_guard_seq = int(params.get("since_guard_seq", 0) or 0)
             gt = _collect_hook_guard_telemetry(since_guard_seq)
             fr_payload = {
-                "macho_calls": [e for e in _FLIGHT_RECORDER if int(e.get("seq", 0) or 0) > since_seq][-120:],
+                "macho_calls": [e for e in _FLIGHT_RECORDER if int(e.get("seq", 0) or 0) > since_seq][-_MAX_STEP_MACHO_CALLS:],
                 "scatters_observed": [s.get("event") for s in _RECENT_SCATTERS[-60:]],
                 "guard_hits": gt["guard_hits"],
                 "guard_summary": gt["guard_summary"],
