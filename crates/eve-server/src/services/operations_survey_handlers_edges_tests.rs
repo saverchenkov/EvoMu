@@ -146,7 +146,7 @@ fn survey_dmy_catalog_eligibility_and_slash_parsing_edges() {
         execute_survey_slash(&ctx, char_id, "/survey invalid", "invalid")
             .unwrap_err()
             .code,
-        "InvalidSlashArgument"
+        "InvalidSlashArgument" // rpc-lint: allow RpcError code assertion, not an RPC method on survey
     );
     assert_eq!(
         execute_survey_slash(&ctx, char_id, "/survey schedule 0", "schedule 0")

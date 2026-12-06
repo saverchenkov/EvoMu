@@ -183,7 +183,7 @@ fn test_operations_survey_handlers_edge_errors_eligibility_and_redeem_delivery()
     );
     assert_eq!(
         execute_survey_slash(&ctx, char_id, "/survey bogus", "bogus").unwrap_err().code,
-        "InvalidSlashArgument"
+        "InvalidSlashArgument" // rpc-lint: allow RpcError code assertion, not an RPC method on survey
     );
     assert_eq!(
         execute_survey_slash(&ctx, char_id, "/survey schedule bad", "schedule bad").unwrap_err().code,

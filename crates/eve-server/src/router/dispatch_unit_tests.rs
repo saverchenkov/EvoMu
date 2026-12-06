@@ -343,7 +343,7 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
             .dispatch_rpc(&mut sess, svc, None, method, &[], &kw, None)
             .await
             .unwrap_err();
-        assert_eq!(err.code, "InsufficientRole", "expected InsufficientRole on {svc}.{method}");
+        assert_eq!(err.code, "InsufficientRole", "expected InsufficientRole on {svc}.{method}"); // rpc-lint: allow RpcError code assertion, not an RPC method on serviceGatewayMgr
     }
     for (svc, method) in [
         ("taleMgr", "MaterializeSystemLOD2"), // rpc-lint: allow unregistered dispatch test fixture
