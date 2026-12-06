@@ -1067,6 +1067,7 @@ impl Ballpark {
 
         for ball_id in warp_exit_stops {
             let mut landing_pos = None;
+            let mut landing_vel = None;
             if let Some(b) = self.balls.get_mut(&ball_id) {
                 let max_v = b.max_velocity.max(0.0);
                 if !b.velocity.is_finite() {
@@ -1084,6 +1085,9 @@ impl Ballpark {
                 if b.position.is_finite() {
                     landing_pos = Some(b.position.to_array());
                 }
+                if b.velocity.is_finite() {
+                    landing_vel = Some(b.velocity.to_array());
+                }
             }
             if let Some(cs) = self.combat_states.get_mut(&ball_id) {
                 cs.is_emergency_warping = false;
@@ -1094,6 +1098,14 @@ impl Ballpark {
             }
             let ev_pos = landing_pos.map(|position| DestinyEvent::SetBallPosition { ball_id, position });
             let ev = DestinyEvent::Stop { ball_id };
+            // CCP V24 `_destiny.so` `DSTBALL_STOP` retains the ball's existing velocity rather than
+            // clearing or clamping it. When the server finishes warp ahead of the client's local
+            // `DSTBALL_WARP` S-curve (for example under `AdvanceClock` sim-time injections or latency),
+            // emitting `Stop` without `SetBallVelocity` leaves the client coasting from FTL speed
+            // (~1B m/s) for `v_0 * tau` millions of km past the destination grid. Seed the clamped
+            // sub-warp exit coast velocity immediately after `Stop` so both client and server agree.
+            let ev_vel =
+                landing_vel.map(|velocity| DestinyEvent::SetBallVelocity { ball_id, velocity });
             let ev_massive = DestinyEvent::SetBallMassive {
                 ball_id,
                 is_massive: true,
@@ -1109,6 +1121,9 @@ impl Ballpark {
                 self.pending_events.push(pos_ev.clone());
             }
             self.pending_events.push(ev.clone());
+            if let Some(ref vel_ev) = ev_vel {
+                self.pending_events.push(vel_ev.clone());
+            }
             self.pending_events.push(ev_massive.clone());
             self.pending_events.push(ev_deact.clone());
             self.pending_events.push(ev_sfx.clone());
@@ -1119,6 +1134,9 @@ impl Ballpark {
                     self.queue_event_for_grid_observers(gid, None, pos_ev);
                 }
                 self.queue_event_for_grid_observers(gid, None, &ev);
+                if let Some(ref vel_ev) = ev_vel {
+                    self.queue_event_for_grid_observers(gid, None, vel_ev);
+                }
                 self.queue_event_for_grid_observers(gid, None, &ev_massive);
                 self.queue_event_for_grid_observers(gid, None, &ev_sfx);
             }
