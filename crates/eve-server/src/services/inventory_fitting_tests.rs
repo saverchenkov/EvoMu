@@ -4625,3 +4625,696 @@ async fn invbroker_add_charge_into_slot_negative_cases_emit_no_sublocation_notic
     assert_eq!(err.code, "AmmoNotReachable");
     assert_no_subloc_notifs(&ctx, "cross-slot charge move");
 }
+
+fn collect_subloc_qty_events(
+    notifs: &[crate::router::PendingMachoNotification],
+    ship_id: i64,
+    flag_u16: u16,
+    type_id: u32,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for n in notifs {
+        if n.event != "OnModuleAttributeChanges" {
+            continue;
+        }
+        let Some(PyRep::List(entries)) = n.args.first() else {
+            continue;
+        };
+        for e in entries {
+            let (PyRep::Tuple(t) | PyRep::List(t)) = e else {
+                continue;
+            };
+            let slice = if t.first().and_then(|v| v.as_str()) == Some("OnModuleAttributeChange") {
+                &t[1..]
+            } else {
+                t.as_slice()
+            };
+            if slice.len() < 6
+                || slice[2].as_i64() != Some(i64::from(eve_sde::attr_ids::QUANTITY))
+            {
+                continue;
+            }
+            let PyRep::Tuple(sub) = &slice[1] else {
+                continue;
+            };
+            if sub.len() == 3
+                && sub[0].as_i64() == Some(ship_id)
+                && sub[1].as_i64() == Some(i64::from(flag_u16))
+                && sub[2].as_i64() == Some(i64::from(type_id))
+            {
+                if let (Some(new_val), Some(old_val)) = (slice[4].as_f64(), slice[5].as_f64()) {
+                    out.push((old_val, new_val));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn fit_fitting_multi_hangar_stacks_merges_slot_and_survives_topup_noop_swap_reslot_unload_f01()
+{
+    let char_id = 90_000_001_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 96_684_100_i64;
+    let gun_id = 96_684_101_i64;
+    let hangar_ammo_a = 96_684_102_i64;
+    let hangar_ammo_b = 96_684_103_i64;
+    let cargo_topup_id = 96_684_104_i64;
+    let cargo_swap_id = 96_684_105_i64;
+
+    let (ctx, mut session, ship_bound, hangar_bound) =
+        setup_rifter_docked_for_sublocation_test(char_id, station_id, ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            gun_id,
+            eve_db::InventoryItemRecord {
+                item_id: gun_id,
+                type_id: 484, // 200mm AutoCannon I
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        // Two separate unstacked hangar piles of Phased Plasma S (178): 10 + 15 = 25.
+        snap.items.insert(
+            hangar_ammo_a,
+            eve_db::InventoryItemRecord {
+                item_id: hangar_ammo_a,
+                type_id: 178,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            hangar_ammo_b,
+            eve_db::InventoryItemRecord {
+                item_id: hangar_ammo_b,
+                type_id: 178,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 15,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cargo_topup_id,
+            eve_db::InventoryItemRecord {
+                item_id: cargo_topup_id,
+                type_id: 178,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cargo_swap_id,
+            eve_db::InventoryItemRecord {
+                item_id: cargo_swap_id,
+                type_id: 179, // Fusion S
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut shadow =
+        eve_testkit::shadow_client::ShadowClient::from_world(char_id, &ctx.db, Some(&ctx.sde));
+    let mut tracker = V24ClientDogmaSublocationTracker::new(ship_id);
+
+    // 1. FitFitting pulls 25x Phased Plasma S from two hangar stacks (10 + 15) into HiSlot1 (28).
+    let fit_data = PyRep::List(vec![
+        PyRep::Tuple(vec![
+            PyRep::Integer(484),
+            PyRep::Integer(28),
+            PyRep::Integer(1),
+        ]),
+        PyRep::Tuple(vec![
+            PyRep::Integer(178),
+            PyRep::Integer(28),
+            PyRep::Integer(25),
+        ]),
+    ]);
+    let fit_res = handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "FitFitting",
+        &[PyRep::Integer(ship_id), fit_data],
+        &HashMap::new(),
+    )
+    .await
+    .expect("handled")
+    .expect("multi-stack FitFitting must succeed");
+    assert_eq!(fit_res, PyRep::List(vec![]));
+
+    let slot_stacks_after_fit: Vec<eve_db::InventoryItemRecord> = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(ship_id, InventoryFlag::HiSlot1)
+            .filter(|i| i.type_id == 178)
+            .cloned()
+            .collect()
+    });
+    assert_eq!(
+        slot_stacks_after_fit.len(),
+        1,
+        "FitFitting must merge stackable slot charges into one stack: {slot_stacks_after_fit:?}"
+    );
+    assert_eq!(slot_stacks_after_fit[0].quantity, 25);
+    assert!(
+        !slot_stacks_after_fit[0].singleton,
+        "stackable slot charge must remain non-singleton"
+    );
+    let merged_slot_charge_id = slot_stacks_after_fit[0].item_id;
+
+    let fit_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &fit_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert!(
+        has_sublocation_prime(&fit_notifs, ship_id, 28, 178, 25.0).is_some(),
+        "FitFitting must prime sublocation at aggregated qty 25: {fit_notifs:?}"
+    );
+    let fit_attr = collect_subloc_qty_events(&fit_notifs, ship_id, 28, 178);
+    assert_eq!(fit_attr, vec![(0.0, 25.0)]);
+    tracker
+        .apply(&fit_notifs)
+        .expect("FitFitting sublocation registration must succeed");
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 178)), Some(&25.0));
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 2. Top-up +10 from Cargo -> 25 -> 35 (no spurious prime).
+    let mut hi1_kw = HashMap::new();
+    hi1_kw.insert("flag".into(), PyRep::Integer(28));
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(cargo_topup_id), PyRep::Integer(ship_id)],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("top-up must succeed");
+    let topup_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &topup_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert!(
+        has_sublocation_prime(&topup_notifs, ship_id, 28, 178, 35.0).is_none(),
+        "same-type top-up must not emit redundant OnGodmaPrimeItem: {topup_notifs:?}"
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&topup_notifs, ship_id, 28, 178),
+        vec![(25.0, 35.0)]
+    );
+    tracker
+        .apply(&topup_notifs)
+        .expect("top-up must update tracker cleanly");
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 178)), Some(&35.0));
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 3. Idempotent re-add of loaded charge -> zero prime and zero attr 805.
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[
+            PyRep::Integer(merged_slot_charge_id),
+            PyRep::Integer(ship_id),
+        ],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("idempotent re-add must succeed");
+    let noop_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &noop_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert!(
+        !noop_notifs.iter().any(|n| n.event == "OnGodmaPrimeItem"),
+        "idempotent re-add must emit no prime: {noop_notifs:?}"
+    );
+    assert!(
+        collect_subloc_qty_events(&noop_notifs, ship_id, 28, 178).is_empty(),
+        "idempotent re-add must emit no attr 805 change: {noop_notifs:?}"
+    );
+    tracker.apply(&noop_notifs).expect("no-op clean");
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 4. Swap to Fusion S (179) -> expel 178 (35 -> 0), then prime & register 179 (0 -> 20).
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(cargo_swap_id), PyRep::Integer(ship_id)],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("swap must succeed");
+    let swap_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &swap_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert_eq!(
+        collect_subloc_qty_events(&swap_notifs, ship_id, 28, 178),
+        vec![(35.0, 0.0)]
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&swap_notifs, ship_id, 28, 179),
+        vec![(0.0, 20.0)]
+    );
+    tracker
+        .apply(&swap_notifs)
+        .expect("swap must expel 178 before registering 179");
+    assert!(!tracker.dogma_items.contains_key(&(ship_id, 28, 178)));
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 179)), Some(&20.0));
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 5. Reslot HiSlot1 -> HiSlot0, then unload to Hangar.
+    let mut hi0_kw = HashMap::new();
+    hi0_kw.insert("flag".into(), PyRep::Integer(27));
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(gun_id), PyRep::Integer(ship_id)],
+        &hi0_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("reslot must succeed");
+    let reslot_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &reslot_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert_eq!(
+        collect_subloc_qty_events(&reslot_notifs, ship_id, 28, 179),
+        vec![(20.0, 0.0)]
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&reslot_notifs, ship_id, 27, 179),
+        vec![(0.0, 20.0)]
+    );
+    tracker.apply(&reslot_notifs).expect("reslot clean");
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    let mut hangar_kw = HashMap::new();
+    hangar_kw.insert("flag".into(), PyRep::Integer(4));
+    handle(
+        &ctx,
+        &mut session,
+        Some(&hangar_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(cargo_swap_id), PyRep::Integer(ship_id)],
+        &hangar_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("unload to hangar must succeed");
+    let unload_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &unload_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    assert_eq!(
+        collect_subloc_qty_events(&unload_notifs, ship_id, 27, 179),
+        vec![(20.0, 0.0)]
+    );
+    tracker
+        .apply(&unload_notifs)
+        .expect("unload after FitFitting+swap+reslot must not KeyError");
+    assert!(tracker.dogma_items.is_empty());
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+}
+
+#[tokio::test]
+async fn preexisting_multi_stack_slot_charges_invbroker_add_reslot_and_unfit_aggregate_symmetrically_f01()
+{
+    let char_id = 90_000_001_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 96_685_100_i64;
+    let gun_id = 96_685_101_i64;
+    let stack_a = 96_685_110_i64;
+    let stack_b = 96_685_111_i64;
+    let topup_id = 96_685_120_i64;
+    let swap_id = 96_685_121_i64;
+
+    let (ctx, mut session, ship_bound, hangar_bound) =
+        setup_rifter_docked_for_sublocation_test(char_id, station_id, ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            gun_id,
+            eve_db::InventoryItemRecord {
+                item_id: gun_id,
+                type_id: 484, // 200mm AutoCannon I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(gun_id, true);
+    });
+
+    let seed_two_slot_stacks = |ctx: &ServerContext, flag: InventoryFlag, id_a: i64, id_b: i64| {
+        ctx.db.with_mut_snapshot(|snap| {
+            let stale: Vec<i64> = snap
+                .items
+                .items_in_location_with_flag(ship_id, flag)
+                .filter(|i| i.item_id != gun_id)
+                .map(|i| i.item_id)
+                .collect();
+            for sid in stale {
+                snap.items.remove(&sid);
+            }
+            snap.items.insert(
+                id_a,
+                eve_db::InventoryItemRecord {
+                    item_id: id_a,
+                    type_id: 178,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag,
+                    quantity: 10,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                id_b,
+                eve_db::InventoryItemRecord {
+                    item_id: id_b,
+                    type_id: 178,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag,
+                    quantity: 15,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let _ = ctx.drain_notifications_for_char(char_id);
+    };
+
+    let make_primed_tracker = |flag_u16: u16, qty: f64| {
+        let mut t = V24ClientDogmaSublocationTracker::new(ship_id);
+        t.dogma_items.insert((ship_id, flag_u16, 178), qty);
+        t.sublocations_by_flag
+            .insert((ship_id, flag_u16), (ship_id, flag_u16, 178));
+        t.godma_primed.insert((ship_id, flag_u16, 178), qty);
+        t
+    };
+
+    let mut hi1_kw = HashMap::new();
+    hi1_kw.insert("flag".into(), PyRep::Integer(28));
+    let mut hi0_kw = HashMap::new();
+    hi0_kw.insert("flag".into(), PyRep::Integer(27));
+    let mut hangar_kw = HashMap::new();
+    hangar_kw.insert("flag".into(), PyRep::Integer(4));
+
+    // (A) Idempotent re-add of non-minimum stack ID (`stack_b`, qty 15) must emit ZERO prime / attr 805.
+    seed_two_slot_stacks(&ctx, InventoryFlag::HiSlot1, stack_a, stack_b);
+    let mut tracker = make_primed_tracker(28, 25.0);
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(stack_b), PyRep::Integer(ship_id)],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("idempotent re-add of second stack must succeed");
+    let noop_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        !noop_notifs.iter().any(|n| n.event == "OnGodmaPrimeItem"),
+        "idempotent re-add of non-min stack must not emit OnGodmaPrimeItem: {noop_notifs:?}"
+    );
+    assert!(
+        collect_subloc_qty_events(&noop_notifs, ship_id, 28, 178).is_empty(),
+        "idempotent re-add of non-min stack must not emit attr 805: {noop_notifs:?}"
+    );
+    tracker.apply(&noop_notifs).expect("idempotent re-add clean");
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 178)), Some(&25.0));
+
+    // (B) Direct single-stack unload of `stack_a` (10) leaves `stack_b` (15) -> 25 -> 15, then 15 -> 0.
+    handle(
+        &ctx,
+        &mut session,
+        Some(&hangar_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(stack_a), PyRep::Integer(ship_id)],
+        &hangar_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("first stack unload must succeed");
+    let unload_a = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        collect_subloc_qty_events(&unload_a, ship_id, 28, 178),
+        vec![(25.0, 15.0)]
+    );
+    tracker
+        .apply(&unload_a)
+        .expect("unloading first stack must keep sublocation registered at 15");
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 178)), Some(&15.0));
+
+    handle(
+        &ctx,
+        &mut session,
+        Some(&hangar_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(stack_b), PyRep::Integer(ship_id)],
+        &hangar_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("second stack unload must succeed");
+    let unload_b = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        collect_subloc_qty_events(&unload_b, ship_id, 28, 178),
+        vec![(15.0, 0.0)]
+    );
+    tracker
+        .apply(&unload_b)
+        .expect("unloading second stack must expel cleanly without KeyError");
+    assert!(tracker.dogma_items.is_empty());
+
+    // (C) Top-up +10 onto multi-stack slot (10 + 15 = 25) -> consolidates to 35, emits 25 -> 35, no prime.
+    seed_two_slot_stacks(&ctx, InventoryFlag::HiSlot1, stack_a, stack_b);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            topup_id,
+            eve_db::InventoryItemRecord {
+                item_id: topup_id,
+                type_id: 178,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut tracker = make_primed_tracker(28, 25.0);
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(topup_id), PyRep::Integer(ship_id)],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("multi-stack top-up must succeed");
+    let topup_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        !topup_notifs.iter().any(|n| n.event == "OnGodmaPrimeItem"),
+        "multi-stack top-up must not emit spurious OnGodmaPrimeItem: {topup_notifs:?}"
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&topup_notifs, ship_id, 28, 178),
+        vec![(25.0, 35.0)]
+    );
+    tracker
+        .apply(&topup_notifs)
+        .expect("multi-stack top-up must update tracker cleanly");
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 178)), Some(&35.0));
+
+    // (D) Type swap on multi-stack slot (10 + 15 of 178 -> 20 of 179) unloads BOTH stacks of 178.
+    seed_two_slot_stacks(&ctx, InventoryFlag::HiSlot1, stack_a, stack_b);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            swap_id,
+            eve_db::InventoryItemRecord {
+                item_id: swap_id,
+                type_id: 179,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut tracker = make_primed_tracker(28, 25.0);
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(swap_id), PyRep::Integer(ship_id)],
+        &hi1_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("multi-stack type swap must succeed");
+    let swap_notifs = ctx.drain_notifications_for_char(char_id);
+    let remaining_178_in_slot: i32 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(ship_id, InventoryFlag::HiSlot1)
+            .filter(|i| i.type_id == 178)
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(
+        remaining_178_in_slot, 0,
+        "swap must unload ALL stacks of replaced charge type"
+    );
+    let cargo_178_total: i32 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+            .filter(|i| i.type_id == 178)
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(
+        cargo_178_total, 25,
+        "both unloaded stacks (10 + 15) must be conserved in Cargo"
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&swap_notifs, ship_id, 28, 178),
+        vec![(25.0, 0.0)]
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&swap_notifs, ship_id, 28, 179),
+        vec![(0.0, 20.0)]
+    );
+    tracker
+        .apply(&swap_notifs)
+        .expect("multi-stack swap must expel 178 cleanly before registering 179");
+    assert!(!tracker.dogma_items.contains_key(&(ship_id, 28, 178)));
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 28, 179)), Some(&20.0));
+
+    // (E) Charged-module reslot with two slot stacks (10 + 15) emits ONE 25->0 and ONE 0->25 + prime(25).
+    seed_two_slot_stacks(&ctx, InventoryFlag::HiSlot1, stack_a, stack_b);
+    let mut tracker = make_primed_tracker(28, 25.0);
+    handle(
+        &ctx,
+        &mut session,
+        Some(&ship_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(gun_id), PyRep::Integer(ship_id)],
+        &hi0_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("multi-stack reslot must succeed");
+    let reslot_notifs = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        collect_subloc_qty_events(&reslot_notifs, ship_id, 28, 178),
+        vec![(25.0, 0.0)],
+        "reslot must emit one aggregated expel on old slot"
+    );
+    assert_eq!(
+        collect_subloc_qty_events(&reslot_notifs, ship_id, 27, 178),
+        vec![(0.0, 25.0)],
+        "reslot must emit one aggregated registration on new slot"
+    );
+    assert!(
+        has_sublocation_prime(&reslot_notifs, ship_id, 27, 178, 25.0).is_some(),
+        "reslot must prime new slot at aggregated qty 25: {reslot_notifs:?}"
+    );
+    tracker
+        .apply(&reslot_notifs)
+        .expect("multi-stack reslot must apply cleanly without KeyError or duplicate expel");
+    assert!(!tracker.dogma_items.contains_key(&(ship_id, 28, 178)));
+    assert_eq!(tracker.dogma_items.get(&(ship_id, 27, 178)), Some(&25.0));
+
+    // (F) Charged-module unfit from HiSlot0 (holding both reslotted stacks) emits ONE 25->0 expel.
+    handle(
+        &ctx,
+        &mut session,
+        Some(&hangar_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(gun_id), PyRep::Integer(ship_id)],
+        &hangar_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("multi-stack module unfit must succeed");
+    let unfit_notifs = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        collect_subloc_qty_events(&unfit_notifs, ship_id, 27, 178),
+        vec![(25.0, 0.0)],
+        "module unfit must emit one aggregated expel for multi-stack slot"
+    );
+    tracker
+        .apply(&unfit_notifs)
+        .expect("multi-stack module unfit must not KeyError on second stack");
+    assert!(tracker.dogma_items.is_empty());
+}

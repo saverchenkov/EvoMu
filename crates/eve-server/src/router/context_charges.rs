@@ -64,6 +64,18 @@ fn map_charge_consume_err(
 }
 
 impl ServerContext {
+    pub(crate) fn is_crystal_charge_group(group_id: u32) -> bool {
+        is_crystal_charge_group(group_id)
+    }
+
+    pub(crate) fn is_script_charge_group(group_id: u32) -> bool {
+        is_script_charge_group(group_id)
+    }
+
+    pub(crate) fn is_pristine_stackable_charge(item: &eve_db::InventoryItemRecord) -> bool {
+        is_pristine_stackable_charge(item)
+    }
+
     pub(crate) fn is_wear_only_non_singleton_crystal(item: &eve_db::InventoryItemRecord) -> bool {
         !item.singleton
             && item.quantity == 1
@@ -320,24 +332,54 @@ impl ServerContext {
             let max_cap = Self::weapon_slot_max_charge_capacity(weapon_type, charge_type);
             let slot_cap = if is_crystal_type { 1 } else { max_cap };
 
-            // Check if a charge is already in `(ship_id, flag)`
-            let existing_loaded: Option<eve_db::InventoryItemRecord> = snap
+            // Inspect ALL charge stacks currently loaded in `(ship_id, flag)` deterministically
+            // so pre-existing multi-stack slots enforce total capacity, consolidate pristine
+            // same-type stacks on top-up, and unload every mismatched/old stack on swap.
+            let mut existing_loaded: Vec<eve_db::InventoryItemRecord> = snap
                 .items
-                .values()
-                .find(|i| {
-                    i.location_id == ship_id
-                        && i.flag == flag
-                        && self
-                            .sde
-                            .types
-                            .get(&i.type_id)
-                            .map(|t| t.category_id == 8)
-                            .unwrap_or(false)
+                .items_in_location_with_flag(ship_id, flag)
+                .filter(|i| {
+                    self.sde
+                        .types
+                        .get(&i.type_id)
+                        .is_some_and(|t| t.category_id == eve_sde::classification::cat_ids::CHARGE)
                 })
-                .cloned();
+                .cloned()
+                .collect();
+            existing_loaded.sort_by_key(|i| i.item_id);
 
-            let mut current_same_id_qty: Option<(i64, i32)> = None;
-            if let Some(ex_item) = existing_loaded {
+            let mut same_type_pristine: Vec<(i64, i32)> = Vec::new();
+            let mut stacks_to_unload: Vec<eve_db::InventoryItemRecord> = Vec::new();
+            for ex_item in existing_loaded {
+                let ex_is_crystal = self
+                    .sde
+                    .types
+                    .get(&ex_item.type_id)
+                    .is_some_and(|t| is_crystal_charge_group(t.group_id));
+                let can_top_up_same = ex_item.type_id == src_charge.type_id
+                    && !is_crystal_type
+                    && !ex_is_crystal
+                    && is_pristine_stackable_charge(&ex_item)
+                    && is_pristine_stackable_charge(&src_charge);
+                if can_top_up_same {
+                    same_type_pristine.push((ex_item.item_id, ex_item.quantity));
+                } else {
+                    stacks_to_unload.push(ex_item);
+                }
+            }
+
+            let cur_qty: i32 = same_type_pristine
+                .iter()
+                .fold(0_i32, |acc, &(_, q)| acc.saturating_add(q));
+            let room = slot_cap.checked_sub(cur_qty).unwrap_or(0).max(0);
+            if !is_crystal_type && room == 0 && stacks_to_unload.is_empty() {
+                if let Some(&(ex_id, _)) = same_type_pristine.first() {
+                    let ver = snap.items.get(&ex_id).map(|i| i.version).unwrap_or(1);
+                    return Ok((ex_id, src_charge.type_id, cur_qty, ver));
+                }
+            }
+
+            for ex_item in stacks_to_unload {
                 let ex_id = ex_item.item_id;
                 let ex_type_id = ex_item.type_id;
                 let ex_qty = ex_item.quantity;
@@ -346,72 +388,60 @@ impl ServerContext {
                     .types
                     .get(&ex_type_id)
                     .is_some_and(|t| is_crystal_charge_group(t.group_id));
-                let can_top_up_same = ex_type_id == src_charge.type_id
-                    && !is_crystal_type
-                    && !ex_is_crystal
-                    && is_pristine_stackable_charge(&ex_item)
-                    && is_pristine_stackable_charge(&src_charge);
-                if can_top_up_same {
-                    current_same_id_qty = Some((ex_id, ex_qty));
+                // ChangeAmmo or crystal/singleton/worn swap: unload previous charge back to `(ship_id, Cargo)`
+                let ex_mergeable = is_pristine_stackable_charge(&ex_item)
+                    && !snap.is_courier_cargo_item(ex_id)
+                    && !snap.is_item_locked_in_contract_or_job(ex_id);
+                let merge_cargo_id = if ex_mergeable {
+                    snap.items
+                        .items_in_location_with_flag(ship_id, eve_db::InventoryFlag::Cargo)
+                        .filter(|i| {
+                            i.item_id != ex_id
+                                && i.owner_id == char_id
+                                && i.type_id == ex_type_id
+                                && is_pristine_stackable_charge(i)
+                                && !snap.is_courier_cargo_item(i.item_id)
+                                && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                                && i.quantity.checked_add(ex_qty).is_some()
+                        })
+                        .min_by_key(|i| i.item_id)
+                        .map(|i| i.item_id)
                 } else {
-                    // ChangeAmmo or crystal/singleton/worn swap: unload previous charge back to `(ship_id, Cargo)`
-                    let ex_mergeable = is_pristine_stackable_charge(&ex_item)
-                        && !snap.is_courier_cargo_item(ex_id)
-                        && !snap.is_item_locked_in_contract_or_job(ex_id);
-                    let merge_cargo_id = if ex_mergeable {
-                        snap.items
-                            .values()
-                            .find(|i| {
-                                i.item_id != ex_id
-                                    && i.owner_id == char_id
-                                    && i.location_id == ship_id
-                                    && i.flag == eve_db::InventoryFlag::Cargo
-                                    && i.type_id == ex_type_id
-                                    && is_pristine_stackable_charge(i)
-                                    && !snap.is_courier_cargo_item(i.item_id)
-                                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
-                                    && i.quantity.checked_add(ex_qty).is_some()
-                            })
-                            .map(|i| i.item_id)
-                    } else {
-                        None
-                    };
-                    if let Some(mc_id) = merge_cargo_id {
-                        let mc_qty = snap.items.get(&mc_id).map(|m| m.quantity).unwrap_or(0);
-                        let new_mc_qty = ItemQty::try_from_i32(mc_qty)
-                            .and_then(|q| q.checked_add(ItemQty::try_from_i32(ex_qty)?))
-                            .and_then(|q| q.try_into_stack_i32())
-                            .map_err(|e| {
-                                BridgeRpcError::fitting_validation_failed(
-                                    Some(ship_id),
-                                    Some(mc_id),
-                                    Some(i64::from(ex_type_id)),
-                                    &charge_type.name,
-                                    e.to_string(),
-                                )
-                            })?;
-                        snap.items.remove(&ex_id);
-                        if let Some(mc) = snap.items.get_mut(&mc_id) {
-                            mc.quantity = new_mc_qty;
-                            mc.version += 1;
-                        }
-                    } else if let Some(ex_mut) = snap.items.get_mut(&ex_id) {
-                        ex_mut.location_id = ship_id;
-                        ex_mut.flag = eve_db::InventoryFlag::Cargo;
-                        if ex_mut.quantity == 1 && !ex_mut.dynamic_attributes.is_empty() && ex_is_crystal {
-                            ex_mut.singleton = true;
-                        }
-                        ex_mut.version += 1;
+                    None
+                };
+                if let Some(mc_id) = merge_cargo_id {
+                    let mc_qty = snap.items.get(&mc_id).map(|m| m.quantity).unwrap_or(0);
+                    let new_mc_qty = ItemQty::try_from_i32(mc_qty)
+                        .and_then(|q| q.checked_add(ItemQty::try_from_i32(ex_qty)?))
+                        .and_then(|q| q.try_into_stack_i32())
+                        .map_err(|e| {
+                            BridgeRpcError::fitting_validation_failed(
+                                Some(ship_id),
+                                Some(mc_id),
+                                Some(i64::from(ex_type_id)),
+                                &charge_type.name,
+                                e.to_string(),
+                            )
+                        })?;
+                    snap.items.remove(&ex_id);
+                    if let Some(mc) = snap.items.get_mut(&mc_id) {
+                        mc.quantity = new_mc_qty;
+                        mc.version += 1;
                     }
+                } else if let Some(ex_mut) = snap.items.get_mut(&ex_id) {
+                    ex_mut.location_id = ship_id;
+                    ex_mut.flag = eve_db::InventoryFlag::Cargo;
+                    if ex_mut.quantity == 1 && !ex_mut.dynamic_attributes.is_empty() && ex_is_crystal {
+                        ex_mut.singleton = true;
+                    }
+                    ex_mut.version += 1;
                 }
             }
 
-            let cur_qty = current_same_id_qty.map(|(_, q)| q).unwrap_or(0);
-            let room = slot_cap.checked_sub(cur_qty).unwrap_or(0).max(0);
             if !is_crystal_type && room == 0 {
-                if let Some((ex_id, ex_q)) = current_same_id_qty {
+                if let Some(&(ex_id, _)) = same_type_pristine.first() {
                     let ver = snap.items.get(&ex_id).map(|i| i.version).unwrap_or(1);
-                    return Ok((ex_id, src_charge.type_id, ex_q, ver));
+                    return Ok((ex_id, src_charge.type_id, cur_qty, ver));
                 }
             }
             let to_load = if is_crystal_type {
@@ -429,9 +459,39 @@ impl ServerContext {
                 )
             })?;
 
-            if let Some((ex_id, ex_qty)) = current_same_id_qty {
-                let new_ex_qty = ItemQty::try_from_i32(ex_qty)
-                    .and_then(|q| q.checked_add(qty_to_load))
+            if let Some(&(ex_id, _)) = same_type_pristine.first() {
+                let mut total_same = ItemQty::try_from_i32(same_type_pristine[0].1).map_err(|e| {
+                    BridgeRpcError::fitting_validation_failed(
+                        Some(ship_id),
+                        Some(ex_id),
+                        Some(i64::from(src_charge.type_id)),
+                        &charge_type.name,
+                        e.to_string(),
+                    )
+                })?;
+                for &(dup_id, dup_qty) in &same_type_pristine[1..] {
+                    total_same = total_same
+                        .checked_add(ItemQty::try_from_i32(dup_qty).map_err(|e| {
+                            BridgeRpcError::fitting_validation_failed(
+                                Some(ship_id),
+                                Some(dup_id),
+                                Some(i64::from(src_charge.type_id)),
+                                &charge_type.name,
+                                e.to_string(),
+                            )
+                        })?)
+                        .map_err(|e| {
+                            BridgeRpcError::fitting_validation_failed(
+                                Some(ship_id),
+                                Some(dup_id),
+                                Some(i64::from(src_charge.type_id)),
+                                &charge_type.name,
+                                e.to_string(),
+                            )
+                        })?;
+                }
+                let new_ex_qty = total_same
+                    .checked_add(qty_to_load)
                     .and_then(|q| q.try_into_stack_i32())
                     .map_err(|e| {
                         BridgeRpcError::fitting_validation_failed(
@@ -453,6 +513,9 @@ impl ServerContext {
                             char_id,
                         )
                     })?;
+                for &(dup_id, _) in &same_type_pristine[1..] {
+                    snap.items.remove(&dup_id);
+                }
                 let ex_mut = snap.items.get_mut(&ex_id).ok_or_else(|| {
                     BridgeRpcError::fitting_validation_failed(
                         Some(ship_id),

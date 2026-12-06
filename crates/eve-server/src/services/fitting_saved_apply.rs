@@ -2577,6 +2577,8 @@ fn validate_and_apply_fitting_with_options(
         fitted_online_states,
         failed_ship_id,
         renamed_ship_ids,
+        prev_slot_charges,
+        post_slot_charges,
     ) = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
         let mut fitted_count = 0_i64;
         let mut missing: HashMap<TypeId, i64> = HashMap::new();
@@ -2584,6 +2586,12 @@ fn validate_and_apply_fitting_with_options(
         let mut fitted_online_states: HashMap<i64, bool> = HashMap::new();
         let mut failed_ship_id: Option<i64> = None;
         let mut renamed_ship_ids: Vec<i64> = Vec::new();
+        let mut prev_slot_charges: std::collections::BTreeMap<(i64, u16, u32), i32> =
+            std::collections::BTreeMap::new();
+        let mut post_slot_charges: std::collections::BTreeMap<
+            (i64, u16, u32),
+            (i32, eve_db::InventoryItemRecord),
+        > = std::collections::BTreeMap::new();
 
         let cont_owner_opt = if let Some(cont_id) = options.source_container_id {
             Some(validate_source_container_in_snap(
@@ -2712,6 +2720,20 @@ fn validate_and_apply_fitting_with_options(
                 }
             };
             resolved_ship_ids.push(ship_id);
+            for it in snap.items.items_in_location(ship_id) {
+                if it.quantity > 0
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(it.flag)
+                    && ctx
+                        .sde
+                        .types
+                        .get(&it.type_id)
+                        .is_some_and(|t| t.category_id == cat_ids::CHARGE)
+                {
+                    let key = (ship_id, it.flag as u16, it.type_id);
+                    let entry = prev_slot_charges.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(it.quantity);
+                }
+            }
             let ship_type_id = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
             let mut engine =
                 eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_type_id, &ctx.sde)
@@ -2896,6 +2918,13 @@ fn validate_and_apply_fitting_with_options(
                 } else {
                     true
                 };
+                let is_stackable_slot_charge = !is_mod
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(flag)
+                    && ctx.sde.types.get(&tid).is_some_and(|t| {
+                        t.category_id == cat_ids::CHARGE
+                            && !ServerContext::is_crystal_charge_group(t.group_id)
+                            && !ServerContext::is_script_charge_group(t.group_id)
+                    });
                 let mut to_consume = req_qty;
                 for (cid, avail, src_owner) in matching_stacks {
                     if to_consume <= 0 {
@@ -2921,6 +2950,72 @@ fn validate_and_apply_fitting_with_options(
                     } else {
                         None
                     };
+                    let merge_slot_charge_id = if is_stackable_slot_charge
+                        && snap
+                            .items
+                            .get(&cid)
+                            .is_some_and(ServerContext::is_pristine_stackable_charge)
+                    {
+                        snap.items
+                            .items_in_location_with_flag(ship_id, flag)
+                            .filter(|i| {
+                                i.item_id != cid
+                                    && i.owner_id == char_id
+                                    && i.type_id == tid
+                                    && ServerContext::is_pristine_stackable_charge(i)
+                                    && !snap.is_courier_cargo_item(i.item_id)
+                                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                                    && i.quantity.checked_add(take).is_some()
+                            })
+                            .min_by_key(|i| i.item_id)
+                            .map(|i| i.item_id)
+                    } else {
+                        None
+                    };
+                    if let Some(existing_slot_id) = merge_slot_charge_id {
+                        if snap
+                            .consume_exact_item_quantity(
+                                cid,
+                                take,
+                                make_stack_opts(actor, src_owner),
+                            )
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        if let Some(existing) = snap.items.get_mut(&existing_slot_id) {
+                            existing.quantity = existing.quantity.saturating_add(take);
+                            existing.singleton = false;
+                            existing.version += 1;
+                            let merged_rec = existing.clone();
+                            if let Some(cont_id) = options.source_container_id {
+                                crate::services::fitting_containers_ships::record_inv_move_logs_in_snap(
+                                    &ctx.sde,
+                                    snap,
+                                    char_id,
+                                    existing_slot_id,
+                                    cid,
+                                    tid,
+                                    take,
+                                    cont_id,
+                                    ship_id,
+                                    true,
+                                    now_unix,
+                                )?;
+                            }
+                            if let Some(prev) = moved_items
+                                .iter_mut()
+                                .find(|m| m.item_id == existing_slot_id)
+                            {
+                                *prev = merged_rec;
+                            } else {
+                                moved_items.push(merged_rec);
+                            }
+                            ship_fitted = true;
+                            to_consume -= take;
+                            continue;
+                        }
+                    }
                     if take == avail && (!is_mod || take == 1) {
                         if !snap
                             .items
@@ -2939,7 +3034,7 @@ fn validate_and_apply_fitting_with_options(
                                 flag,
                             ),
                         ) {
-                            moved.singleton = is_mod || take == 1;
+                            moved.singleton = is_mod || (!is_stackable_slot_charge && take == 1);
                             if let Some(it) = snap.items.get_mut(&cid) {
                                 it.singleton = moved.singleton;
                             }
@@ -2989,7 +3084,7 @@ fn validate_and_apply_fitting_with_options(
                             location_id: ship_id,
                             flag,
                             quantity: take,
-                            singleton: is_mod || take == 1,
+                            singleton: is_mod || (!is_stackable_slot_charge && take == 1),
                             version: 1,
                             ..Default::default()
                         };
@@ -3024,6 +3119,28 @@ fn validate_and_apply_fitting_with_options(
                     *missing.entry(tid).or_insert(0) += to_consume as i64;
                     ship_failed = true;
                     continue;
+                }
+            }
+            for it in snap.items.items_in_location(ship_id) {
+                if it.quantity > 0
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(it.flag)
+                    && ctx
+                        .sde
+                        .types
+                        .get(&it.type_id)
+                        .is_some_and(|t| t.category_id == cat_ids::CHARGE)
+                {
+                    let key = (ship_id, it.flag as u16, it.type_id);
+                    post_slot_charges
+                        .entry(key)
+                        .and_modify(|(qty, rep)| {
+                            *qty = qty.saturating_add(it.quantity);
+                            if it.item_id < rep.item_id {
+                                *rep = it.clone();
+                            }
+                            rep.quantity = *qty;
+                        })
+                        .or_insert_with(|| (it.quantity, it.clone()));
                 }
             }
             if ship_fitted {
@@ -3063,6 +3180,8 @@ fn validate_and_apply_fitting_with_options(
             fitted_online_states,
             failed_ship_id,
             renamed_ship_ids,
+            prev_slot_charges,
+            post_slot_charges,
         ))
     })?;
 
@@ -3076,10 +3195,6 @@ fn validate_and_apply_fitting_with_options(
     }
     let mut fit_by_ship: HashMap<i64, Option<eve_dogma::ShipFittingEngine>> = HashMap::new();
     if fitted_count > 0 && !moved_items.is_empty() && emit_single_item_change {
-        let mut fitted_charge_sublocs: std::collections::BTreeMap<
-            (i64, u16, u32),
-            eve_db::InventoryItemRecord,
-        > = std::collections::BTreeMap::new();
         for item in &moved_items {
             if let Some(&online) = fitted_online_states.get(&item.item_id) {
                 let fit_opt = fit_by_ship
@@ -3096,49 +3211,37 @@ fn validate_and_apply_fitting_with_options(
                     fit_opt.as_ref(),
                     false,
                 );
-            } else if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(item.flag)
-                && item.quantity > 0
-                && ctx
-                    .sde
-                    .types
-                    .get(&item.type_id)
-                    .is_some_and(|t| t.category_id == 8)
-            {
-                fitted_charge_sublocs
-                    .entry((item.location_id, item.flag as u16, item.type_id))
-                    .and_modify(|agg| {
-                        agg.quantity = agg.quantity.saturating_add(item.quantity);
-                    })
-                    .or_insert_with(|| item.clone());
             }
         }
-        // Prime `godma` and register `clientDogmaLocation` sublocations for any slot-loaded
-        // charges placed directly by single-ship `FitFitting` (`fitData` with module slot flags).
-        for ((ship_id, _, _), mut agg_charge) in fitted_charge_sublocs {
-            let live_slot_qty: i32 = ctx.db.with_snapshot(|snap| {
-                snap.items
-                    .items_in_location_with_flag(ship_id, agg_charge.flag)
-                    .filter(|i| i.type_id == agg_charge.type_id && i.quantity > 0)
-                    .map(|i| i.quantity)
-                    .fold(0_i32, i32::saturating_add)
-            });
-            if live_slot_qty > 0 {
-                agg_charge.quantity = live_slot_qty;
+        // Prime `godma` and register `clientDogmaLocation` sublocations using the atomic
+        // pre/post commit slot totals captured inside `try_with_mut_snapshot`.
+        for ((ship_id, flag_u16, tid), (post_qty, rep_charge)) in post_slot_charges {
+            if post_qty <= 0 {
+                continue;
             }
-            crate::services::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime(
-                ctx,
-                char_id,
-                ship_id,
-                &agg_charge,
-            );
+            let prev_qty = prev_slot_charges
+                .get(&(ship_id, flag_u16, tid))
+                .copied()
+                .unwrap_or(0);
+            if prev_qty == post_qty {
+                continue;
+            }
+            if prev_qty == 0 {
+                crate::services::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime(
+                    ctx,
+                    char_id,
+                    ship_id,
+                    &rep_charge,
+                );
+            }
             crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
                 ctx,
                 char_id,
                 ship_id,
-                agg_charge.flag,
-                agg_charge.type_id,
-                0,
-                agg_charge.quantity,
+                rep_charge.flag,
+                tid,
+                prev_qty,
+                post_qty,
             );
         }
     }
