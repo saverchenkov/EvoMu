@@ -45,6 +45,7 @@ if BRIDGE_DIR not in sys.path:
 import evomu_bridge  # noqa: E402
 import gm_slash_utils  # noqa: E402
 import guard_registry  # noqa: E402
+import partner_driver  # noqa: E402
 import ui_scenario_scorecard  # noqa: E402
 
 DEFAULT_CLIENT_APP = os.path.expanduser(
@@ -395,54 +396,7 @@ class HarnessSM(object):
         self.logger.info("ScatterEvent %s args=%.600r" % (event_name, args))
 
 
-def _destiny_update_contains_ball(update_entry, target_ball_id):
-    """Inspects a DoDestinyUpdate action tuple to determine if it references `target_ball_id`."""
-    if not isinstance(update_entry, (tuple, list)) or len(update_entry) < 2:
-        return False
-    body = update_entry[1]
-    if not isinstance(body, (tuple, list)) or len(body) < 2:
-        return False
-    action_name, action_args = body[0], body[1]
-    if action_name == "SetState":
-        kv = action_args[0] if (isinstance(action_args, (tuple, list)) and len(action_args) > 0) else action_args
-        ego = getattr(kv, "ego", None) or (kv.get("ego") if isinstance(kv, dict) else None)
-        if ego == target_ball_id:
-            return True
-        slims = getattr(kv, "slims", None) or (kv.get("slims") if isinstance(kv, dict) else None) or []
-        for slim in slims:
-            item_id = getattr(slim, "itemID", None) or (
-                (slim.get("itemID") or (slim.get("args", {}).get("itemID") if isinstance(slim.get("args"), dict) else None))
-                if isinstance(slim, dict)
-                else None
-            )
-            if item_id == target_ball_id:
-                return True
-        dmg = getattr(kv, "damageState", None) or (kv.get("damageState") if isinstance(kv, dict) else None) or {}
-        if isinstance(dmg, dict) and (target_ball_id in dmg or str(target_ball_id) in dmg):
-            return True
-    elif action_name in ("AddBalls2", "AddBalls"):
-        chunk = action_args[0] if (isinstance(action_args, (tuple, list)) and len(action_args) > 0) else action_args
-        if isinstance(chunk, (tuple, list)) and len(chunk) >= 2:
-            extra_data = chunk[1]
-            if isinstance(extra_data, (tuple, list)):
-                for item in extra_data:
-                    slim = item[0] if isinstance(item, (tuple, list)) and len(item) > 0 else item
-                    item_id = getattr(slim, "itemID", None) or (slim.get("itemID") if isinstance(slim, dict) else None)
-                    if item_id == target_ball_id:
-                        return True
-            if len(chunk) >= 3 and isinstance(chunk[2], dict) and target_ball_id in chunk[2]:
-                return True
-    elif action_name == "AddBall":
-        if isinstance(action_args, (tuple, list)) and len(action_args) > 0:
-            extra = action_args[0]
-            slim = extra[0] if isinstance(extra, (tuple, list)) and len(extra) > 0 else extra
-            item_id = getattr(slim, "itemID", None) or (slim.get("itemID") if isinstance(slim, dict) else None)
-            if item_id == target_ball_id:
-                return True
-    elif isinstance(action_args, (tuple, list)) and len(action_args) > 0:
-        if action_args[0] == target_ball_id:
-            return True
-    return False
+_destiny_update_contains_ball = partner_driver.destiny_update_contains_ball
 
 
 def client_executable(client_app):
@@ -655,7 +609,7 @@ def _host_capture_window(path, client_pid):
 
 
 class IpcCoordinator(object):
-    """Coordinates Client 2 (`evomu_bridge`) & markers with the in-client driver."""
+    """Coordinates Client 2 (`partner_driver.PartnerDriver`) & markers with the in-client driver."""
 
     def __init__(
         self,
@@ -668,6 +622,7 @@ class IpcCoordinator(object):
         client_logs_dir="",
         worker_id="",
         can_restart_server=True,
+        partner_config=None,
     ):
         self.host = host
         self.bridge_port = bridge_port
@@ -686,9 +641,16 @@ class IpcCoordinator(object):
         self._active_span_jid = None
         self._active_span_starts = {}
         self._known_files_at_start = set()
-        self.sm2 = None
-        self.b2 = None
-        self.char2_id = 90000002
+        cfg = partner_config or partner_driver.PartnerConfig(
+            host=host, bridge_port=int(bridge_port or 0)
+        )
+        self.partner = partner_driver.PartnerDriver(
+            config=cfg,
+            logger=self.log2,
+            gm_clear_timer_fn=self._gm_clear_session_timer,
+            gm_advance_clock_fn=self._gm_advance_clock,
+            gm_slash_fn=self._gm_slash_cmd,
+        )
         self.log_gm = None
         self.sm_gm = None
         self.b_gm = None
@@ -697,7 +659,6 @@ class IpcCoordinator(object):
         self._gm_sim_seq = 0
         self._gm_sim_injections = []
         self.c1_authenticated = False
-        self.c2_authenticated = False
         self.client_pid = None
         self.progress_dict = progress_dict
         self.boot_guard_telemetry = None
@@ -714,16 +675,67 @@ class IpcCoordinator(object):
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
 
+    def _get_or_create_partner(self):
+        p = self.__dict__.get("partner")
+        if p is None:
+            cfg = partner_driver.PartnerConfig(
+                host=self.__dict__.get("host", "127.0.0.1"),
+                bridge_port=int(self.__dict__.get("bridge_port", 0) or 0),
+            )
+            p = partner_driver.PartnerDriver(
+                config=cfg,
+                logger=self.__dict__.get("log2"),
+                gm_clear_timer_fn=getattr(self, "_gm_clear_session_timer", None),
+                gm_advance_clock_fn=getattr(self, "_gm_advance_clock", None),
+                gm_slash_fn=getattr(self, "_gm_slash_cmd", None),
+            )
+            self.__dict__["partner"] = p
+        return p
+
+    @property
+    def sm2(self):
+        return self._get_or_create_partner().sm
+
+    @sm2.setter
+    def sm2(self, value):
+        partner = self._get_or_create_partner()
+        partner.sm = value
+        # Allow unit tests to inject fake service managers (`_SimpleSM`), while never
+        # weakening auth/connection checks for real `PartnerServiceManager` sessions.
+        partner._allow_injected_sm = (
+            value is not None
+            and not isinstance(value, partner_driver.PartnerServiceManager)
+        )
+
+    @property
+    def b2(self):
+        return self._get_or_create_partner().bridge
+
+    @b2.setter
+    def b2(self, value):
+        self._get_or_create_partner().bridge = value
+
+    @property
+    def char2_id(self):
+        return self._get_or_create_partner().char_id
+
+    @char2_id.setter
+    def char2_id(self, value):
+        self._get_or_create_partner().char_id = int(value)
+
+    @property
+    def c2_authenticated(self):
+        return self._get_or_create_partner().authenticated
+
+    @c2_authenticated.setter
+    def c2_authenticated(self, value):
+        self._get_or_create_partner().authenticated = bool(value)
+
     def reset_connections(self):
         """Closes cached C2 and GM bridge connections before/after a server restart."""
         with self._lock:
-            if self.b2 is not None:
-                try:
-                    self.b2.close()
-                except Exception:
-                    pass
-                self.b2 = None
-                self.sm2 = None
+            if self.__dict__.get("partner") is not None:
+                self.partner.close()
             if self.b_gm is not None:
                 try:
                     self.b_gm.close()
@@ -793,29 +805,16 @@ class IpcCoordinator(object):
         self._known_files_at_start = set()
 
     def _ensure_c2(self, force=False):
-        if not force and self.b2 is not None and getattr(self.b2, "connected", False):
-            return
-        if self.b2 is not None:
-            try:
-                self.b2.close()
-            except Exception:
-                pass
-            self.b2 = None
-        evomu_bridge.DEFAULT_RPC_TIMEOUT = 30.0
-        self.sm2 = HarnessSM(self.log2)
-        self.b2 = evomu_bridge.install_service_manager_hook(
-            self.sm2, host=self.host, port=self.bridge_port
-        )
-        self.sm2.RemoteSvc("authentication").Login("other", "other-secret")
-        chars2 = self.sm2.RemoteSvc("charUnboundMgr").GetCharactersToSelect()
-        self.char2_id = int(chars2[0].characterID)
-        self.sm2.RemoteSvc("charUnboundMgr").SelectCharacterID(self.char2_id)
-        self.c2_authenticated = True
-        try:
-            self._gm_slash_cmd("/giveisk 50000000", target_char_id=self.char2_id)
-        except Exception:
-            pass
-        self.log2.info("Client 2 ready char2_id=%d" % self.char2_id)
+        partner = self._get_or_create_partner()
+        res = partner.ensure_ready(force=force, propagate_exceptions=True)
+        if not isinstance(res, dict) or not res.get("ok"):
+            err_msg = (
+                res.get("error")
+                if isinstance(res, dict) and res.get("error")
+                else "Partner session ensure_ready failed"
+            )
+            raise RuntimeError(err_msg)
+        return res
 
     def _ensure_gm(self, force=False):
         if not force and self.b_gm is not None and getattr(self.b_gm, "connected", False):
@@ -990,113 +989,8 @@ class IpcCoordinator(object):
         raise RuntimeError(str(last_exc) if last_exc is not None else "GM SlashCmd failed")
 
     def _run_c2_cmd(self, cmd, req):
-        if cmd == "ensure_client2_ready":
-            return {"ok": True, "char2_id": self.char2_id}
-        if cmd == "test_chat_with_c2":
-            self.sm2.RemoteSvc("XmppChatMgr").ResyncSystemChannelAccess(30000142)
-            return {"ok": True}
-        if cmd == "c2_undock_jita":
-            self.sm2.events.clear()
-            self._gm_clear_session_timer(target_char_id=self.char2_id)
-            self.sm2.RemoteSvc("ship").Undock()
-            return {"ok": True}
-        if cmd == "c2_check_ball_and_dock":
-            target_id = int(req.get("target_ball_id", 0))
-            b2_nav, _ = self.sm2.RemoteSvc("beyonce").MachoBindObject(30000142, None)
-            b2_nav.UpdateStateRequest()
-            time.sleep(0.25)
-            updates2 = [ev for ev in self.sm2.events if ev[0] == "DoDestinyUpdate"]
-            saw = False
-            for ev in updates2:
-                for arg in (ev[1] if len(ev) > 1 else ()):
-                    for entry in (arg if isinstance(arg, list) else [arg]):
-                        if _destiny_update_contains_ball(entry, target_id):
-                            saw = True
-            self._gm_clear_session_timer(target_char_id=self.char2_id)
-            try:
-                self._gm_slash_cmd("/heal", target_char_id=self.char2_id)
-                b2_nav.CmdWarpToStuff("item", 60003760, 0.0)
-                self._gm_advance_clock(240, target_char_id=self.char2_id)
-            except Exception:
-                pass
-            self._gm_clear_session_timer(target_char_id=self.char2_id)
-            self.sm2.RemoteSvc("stationSvc").Dock(60003760)
-            self._gm_advance_clock(60, target_char_id=self.char2_id)
-            self._gm_clear_session_timer(target_char_id=self.char2_id)
-            return {"ok": True, "saw_ship": saw or len(updates2) > 0, "updates": len(updates2)}
-        if cmd == "c2_complete_trade":
-            tid = int(req.get("trade_id", 0))
-            if tid <= 0:
-                return {"ok": False, "error": "missing trade_id"}
-            trade_rep = self.sm2.RemoteSvc("trademgr").MakeOffer(tid, True)
-            return {"ok": trade_rep is not None, "trade_id": tid}
-        if cmd == "c2_buy_tritanium":
-            mkt_tid = int(req.get("type_id", 34))
-            mkt_price = float(req.get("price", 100.0))
-            mkt_qty = int(req.get("qty", 5))
-            self.sm2.RemoteSvc("marketProxy").PlaceBuyOrder(60003760, mkt_tid, mkt_price, mkt_qty, -1, 1, 90, False)
-            return {"ok": True}
-        if cmd == "c2_process_contracts":
-            def _c2_trit_qty():
-                _, inv_rows = self.sm2.RemoteSvc("invbroker").MachoBindObject(
-                    60003760, ("List", (), {})
-                )
-                if inv_rows is None:
-                    raise RuntimeError("c2 invbroker List returned None")
-                total = 0
-                for row in inv_rows:
-                    tid = (
-                        row.get("typeID", 0)
-                        if isinstance(row, dict)
-                        else getattr(row, "typeID", 0)
-                    )
-                    if int(tid or 0) == 34:
-                        qty = (
-                            row.get("quantity", 0)
-                            if isinstance(row, dict)
-                            else getattr(row, "quantity", 0)
-                        )
-                        total += max(0, int(qty or 0))
-                return total
-
-            def _c2_bal():
-                val = self.sm2.RemoteSvc("account").GetCashBalance(0)
-                if val is None or isinstance(val, bool):
-                    raise RuntimeError(
-                        "c2 account.GetCashBalance(0) returned non-numeric %r" % (val,)
-                    )
-                return float(val)
-
-            c2_bal_before = _c2_bal()
-            c2_trit_before = _c2_trit_qty()
-            cp = self.sm2.RemoteSvc("contractProxy")
-            if int(req.get("c_ex", 0)):
-                cp.AcceptContract(int(req["c_ex"]), False)
-            if int(req.get("c_auc", 0)):
-                cp.PlaceBid(int(req["c_auc"]), 15000.0, False)
-            if int(req.get("c_cour", 0)):
-                cp.AcceptContract(int(req["c_cour"]), False)
-                cp.CompleteContract(int(req["c_cour"]))
-            c2_bal_after = _c2_bal()
-            c2_trit_after = _c2_trit_qty()
-            return {
-                "ok": True,
-                "c2_bal_before": c2_bal_before,
-                "c2_bal_after": c2_bal_after,
-                "c2_trit_before": c2_trit_before,
-                "c2_trit_after": c2_trit_after,
-            }
-        if cmd == "c2_accept_fleet":
-            if int(req.get("fleet_id", 0)):
-                self.sm2.RemoteSvc("fleetMgr").AcceptInvite(int(req["fleet_id"]), 0, 0)
-            return {"ok": True}
-        if cmd == "c2_read_mail":
-            try:
-                self.sm2.RemoteSvc("mailMgr").GetBody(int(req.get("mail_id", 1)), False)
-            except Exception:
-                pass
-            return {"ok": True}
-        return {"ok": False, "error": "unknown cmd %s" % cmd}
+        partner = self._get_or_create_partner()
+        return partner.execute_command(cmd, req, propagate_exceptions=True)
 
     def _handle_cmd(self, req):
         cmd = req.get("cmd", "")
@@ -1178,6 +1072,23 @@ class IpcCoordinator(object):
                     )
                 except Exception as exc:
                     return {"ok": False, "handled": True, "via": "gm_bridge", "error": repr(exc)}
+            if cmd in ("partner_disconnect", "disconnect"):
+                return self._run_c2_cmd(cmd, req)
+            if cmd in (
+                "partner_reconnect",
+                "reconnect",
+                "ensure_client2_ready",
+                "partner_ready",
+                "ensure_ready",
+            ):
+                for attempt in range(2):
+                    try:
+                        return self._run_c2_cmd(cmd, req)
+                    except (OSError, EOFError, RuntimeError) as exc:
+                        if not _is_gm_transport_error(exc) or attempt > 0:
+                            raise
+            if cmd not in partner_driver.KNOWN_PARTNER_COMMANDS:
+                return self._run_c2_cmd(cmd, req)
             for attempt in range(2):
                 try:
                     self._ensure_c2(force=(attempt > 0))
@@ -1194,22 +1105,59 @@ class IpcCoordinator(object):
                 continue
             except Exception:
                 break
+            rfile = None
             try:
                 rfile = conn.makefile("r", encoding="utf-8", errors="replace")
                 while not self._stop:
                     line = rfile.readline()
                     if not line:
                         break
+                    partner_ref = self.__dict__.get("partner")
+                    cursor_before = partner_ref._mark_cursor() if partner_ref is not None else 0
+                    if partner_ref is not None:
+                        partner_ref._last_error_payload = None
                     try:
                         req = json.loads(line)
                         resp = self._handle_cmd(req)
                     except Exception as exc:
                         self.log2.info("IPC command error: %r" % (exc,))
-                        resp = {"ok": False, "error": repr(exc)}
+                        partner_ref = self.__dict__.get("partner")
+                        last_err = (
+                            getattr(partner_ref, "_last_error_payload", None)
+                            if partner_ref is not None
+                            else None
+                        )
+                        if isinstance(last_err, dict):
+                            resp = dict(last_err)
+                            resp["ok"] = False
+                            resp["error"] = repr(exc)
+                            resp.setdefault("server_reply", None)
+                            if "notifications" not in resp:
+                                resp["notifications"] = (
+                                    partner_ref._collect_notifications(cursor_before)
+                                    if partner_ref is not None
+                                    else []
+                                )
+                        else:
+                            resp = {
+                                "ok": False,
+                                "error": repr(exc),
+                                "server_reply": None,
+                                "notifications": (
+                                    partner_ref._collect_notifications(cursor_before)
+                                    if partner_ref is not None
+                                    else []
+                                ),
+                            }
                     conn.sendall((json.dumps(resp, default=str) + "\n").encode("utf-8"))
             except Exception:
                 pass
             finally:
+                if rfile is not None:
+                    try:
+                        rfile.close()
+                    except Exception:
+                        pass
                 try:
                     conn.close()
                 except Exception:
@@ -1223,11 +1171,8 @@ class IpcCoordinator(object):
             self._sock.close()
         except Exception:
             pass
-        if self.b2 is not None:
-            try:
-                self.b2.close()
-            except Exception:
-                pass
+        if self.__dict__.get("partner") is not None:
+            self.partner.close()
         if self.b_gm is not None:
             try:
                 self.b_gm.close()
@@ -2608,6 +2553,8 @@ def build_worker_command_and_env(
     ]
     if getattr(args, "server_bin", ""):
         cmd.extend(["--server-bin", os.path.abspath(os.path.expanduser(str(args.server_bin)))])
+    if getattr(args, "gm_partner", False):
+        cmd.append("--gm-partner")
     if getattr(args, "launch_real_client", False):
         cmd.append("--launch-real-client")
     if getattr(args, "skip_real_client", False):
@@ -3233,6 +3180,44 @@ def run_parallel_workers(
     )
 
 
+def _write_harness_server_toml(
+    cfg_path,
+    macho_port,
+    bridge_port,
+    esi_port,
+    quasar_grpc_port,
+    xmpp_port,
+    sde_path,
+    db_path,
+    partner_spec=None,
+):
+    """Writes `evomu_harness.toml` with canonical `seed_demo` + `demo` account and optional partner block."""
+    with open(cfg_path, "w") as cf:
+        cf.write(
+            'bind_address = "127.0.0.1"\nmacho_port = %d\nbridge_port = %d\n'
+            'esi_port = %d\nquasar_grpc_port = %d\nxmpp_port = %d\nsde_path = %s\nworld_db_path = %s\n\n'
+            '[feature_flags]\nenable_quasar_gateway = true\nenable_esi_http = true\n'
+            'enable_living_world = true\nseed_demo = true\nfree_fast_checkout_plex = true\n'
+            'starter_plex_balance = 50000\n\n'
+            '[[player_accounts]]\nusername = "demo"\npassword_token = "demo-secret"\n'
+            '[player_accounts.starter_character]\nname = "Demo Pilot"\n'
+            'bloodline_id = 1\ngender = 0\nancestry_id = 11\nschool_id = 17\n'
+            'solar_system_id = 30000142\nstation_id = 60003760\n'
+            'initial_balance_isk = 1000000000\ninitial_balance_plex = 50000\n\n'
+            % (
+                macho_port,
+                bridge_port,
+                esi_port,
+                quasar_grpc_port,
+                xmpp_port,
+                json.dumps(str(sde_path)),
+                json.dumps(str(db_path)),
+            )
+        )
+        if partner_spec is not None:
+            cf.write(partner_driver.format_partner_server_config_toml(partner_spec))
+
+
 def spawn_eve_server(
     srv_bin,
     cfg_path,
@@ -3449,6 +3434,11 @@ def main(argv=None):
     ap.add_argument("--only", action="append", default=[], help="Comma-separated journey ID(s) to execute (may be repeated)")
     ap.add_argument("--silent", action="store_true", help="Pass /silent when launching real client (disables rendering & screenshots)")
     ap.add_argument(
+        "--gm-partner",
+        action="store_true",
+        help="Provision and log in the partner as an explicit GM account instead of a normal player account",
+    )
+    ap.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -3506,7 +3496,8 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _raise_exit)
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
-    journeys_spec = json.load(open(args.journeys, "r"))
+    with open(args.journeys, "r") as jf:
+        journeys_spec = json.load(jf)
     raw_journey_list = journeys_spec.get("journeys", [])
     only_ids = _parse_only_ids(args.only)
     if only_ids:
@@ -3578,6 +3569,9 @@ def main(argv=None):
     bridge_stats = {"authenticated_clients": 0, "connect_failed": False}
     concurrent_clients_tested = 0
     is_parallel_worker = _is_parallel_worker_env()
+    partner_spec = partner_driver.default_partner_account_spec(
+        gm_partner=bool(args.gm_partner)
+    )
     try:
         if bridge_port == 0:
             if parsed_allocated_ports is not None:
@@ -3625,23 +3619,60 @@ def main(argv=None):
             for stale in (db_path, db_path + "-wal", db_path + "-shm"):
                 if os.path.exists(stale):
                     os.remove(stale)
-            with open(cfg_path, "w") as cf:
-                cf.write(
-                    'bind_address = "127.0.0.1"\nmacho_port = %d\nbridge_port = %d\n'
-                    'esi_port = %d\nquasar_grpc_port = %d\nxmpp_port = %d\nsde_path = "%s"\nworld_db_path = "%s"\n\n'
-                    '[feature_flags]\nenable_quasar_gateway = true\nenable_esi_http = true\n'
-                    'enable_living_world = true\nseed_demo = true\nfree_fast_checkout_plex = true\n'
-                    'starter_plex_balance = 50000\n\n'
-                    '[[player_accounts]]\nusername = "demo"\npassword_token = "demo-secret"\n'
-                    '[player_accounts.starter_character]\nname = "Demo Pilot"\n'
-                    'bloodline_id = 1\ngender = 0\nancestry_id = 11\nschool_id = 17\n'
-                    'solar_system_id = 30000142\nstation_id = 60003760\n'
-                    'initial_balance_isk = 1000000000\ninitial_balance_plex = 50000\n'
-                    % (macho_port, bridge_port, esi_port, quasar_grpc_port, xmpp_port, sde_path, db_path)
-                )
             srv_bin = find_server_binary(args.server_bin)
             if srv_bin is None:
                 raise RuntimeError("Could not locate compiled eve-server binary")
+            if partner_spec.is_gm:
+                # GM admin_accounts entries run `provision_gm_account` before `seed_demo_world_fixtures()`
+                # (`snap.characters.is_empty()`), which would skip `populate_demo_snapshot_with_sde`
+                # on a fresh DB. Seed the fresh SQLite world first without an admin account block,
+                # stop cleanly so demo fixtures persist, then rewrite TOML with `partner_spec`.
+                _write_harness_server_toml(
+                    cfg_path=cfg_path,
+                    macho_port=macho_port,
+                    bridge_port=bridge_port,
+                    esi_port=esi_port,
+                    quasar_grpc_port=quasar_grpc_port,
+                    xmpp_port=xmpp_port,
+                    sde_path=sde_path,
+                    db_path=db_path,
+                    partner_spec=None,
+                )
+                seed_proc = None
+                try:
+                    seed_proc = spawn_eve_server(
+                        srv_bin=srv_bin,
+                        cfg_path=cfg_path,
+                        sde_path=sde_path,
+                        qdesc_path=qdesc_path,
+                        xmpp_port=xmpp_port,
+                        server_log_path=server_log_path,
+                        host=args.host,
+                        bridge_port=bridge_port,
+                        macho_port=macho_port,
+                        truncate_log=True,
+                    )
+                    seed_rc = stop_eve_server(seed_proc, timeout_sec=15.0)
+                    seed_proc = None
+                    if seed_rc != 0:
+                        raise RuntimeError(
+                            "Seed-init eve-server exited rc=%r during --gm-partner bootstrap"
+                            % (seed_rc,)
+                        )
+                finally:
+                    if seed_proc is not None:
+                        stop_eve_server(seed_proc, timeout_sec=5.0)
+            _write_harness_server_toml(
+                cfg_path=cfg_path,
+                macho_port=macho_port,
+                bridge_port=bridge_port,
+                esi_port=esi_port,
+                quasar_grpc_port=quasar_grpc_port,
+                xmpp_port=xmpp_port,
+                sde_path=sde_path,
+                db_path=db_path,
+                partner_spec=partner_spec,
+            )
             server_proc = spawn_eve_server(
                 srv_bin=srv_bin,
                 cfg_path=cfg_path,
@@ -3672,6 +3703,14 @@ def main(argv=None):
                 client_logs_dir=client_logs_dir,
                 worker_id=args.worker_id,
                 can_restart_server=(server_proc is not None),
+                partner_config=partner_driver.PartnerConfig(
+                    host=args.host,
+                    bridge_port=bridge_port,
+                    username=partner_spec.username,
+                    password=partner_spec.password,
+                    character_id=(partner_spec.character_id if partner_spec.is_gm else None),
+                    is_gm=partner_spec.is_gm,
+                ),
             )
             user_pw = args.client_login.split(":", 1)
             pw = user_pw[1] if len(user_pw) > 1 else "demo-secret"
