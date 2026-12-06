@@ -4885,3 +4885,179 @@ async fn gh1743_add_target_capsule_no_targeting_systems_and_venture_range_regres
         "out-of-range target must not be locked"
     );
 }
+
+fn assert_dogma_rejected_wire_facts<'a>(
+    service: &str,
+    method: &str,
+    char_id: Option<i64>,
+    err: &'a eve_proto::BridgeRpcError,
+    expected_code: &str,
+    expected_key: eve_proto::UserErrorKey,
+) -> (&'a eve_proto::RejectionFacts, Vec<(String, PyRep)>) {
+    assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
+    let mapping = err.to_client_error_mapped(service, method);
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
+        err.code
+    );
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr, char_id, service, method, err,
+    );
+    assert!(
+        !used_fb,
+        "{service}.{method} ({}) telemetry must not record unmapped CustomInfo fallback",
+        err.code
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        eve_proto::ClientError::Rejected { key, args, .. } => {
+            assert_eq!(key, expected_key, "{service}.{method} UserErrorKey mismatch");
+            let facts = err
+                .rejection_facts()
+                .expect("migrated error must carry RejectionFacts");
+            (facts, args)
+        }
+        other => panic!(
+            "{service}.{method} expected ClientError::Rejected({expected_key:?}), got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn dogma_target_lock_cap_emits_targeting_failed_facts() {
+    use eve_proto::{RejectionFacts, UserErrorKey};
+
+    let skill_err = target_lock_cap_rpc_error(3, true);
+    let (facts, args) = assert_dogma_rejected_wire_facts(
+        "dogmaIM",
+        "AddTarget",
+        None,
+        &skill_err,
+        "TargetingFailed",
+        UserErrorKey::TargetingAptitudeAlreadyFullyUtilized,
+    );
+    assert!(args.iter().any(|(k, v)| k == "limit" && *v == PyRep::Integer(3)));
+    assert_eq!(
+        facts,
+        &RejectionFacts::TargetingFailed {
+            ship_id: None,
+            target_id: None,
+            reason: "max_locked_targets".into(),
+            distance_m: None,
+            max_range_m: None,
+        }
+    );
+
+    let hull_err = target_lock_cap_rpc_error(5, false);
+    let (facts, args) = assert_dogma_rejected_wire_facts(
+        "dogmaIM",
+        "AddTarget",
+        None,
+        &hull_err,
+        "TargetingFailed",
+        UserErrorKey::TargetingSystemsAlreadyFullyUtilized,
+    );
+    assert!(args.iter().any(|(k, v)| k == "limit" && *v == PyRep::Integer(5)));
+    assert_eq!(
+        facts,
+        &RejectionFacts::TargetingFailed {
+            ship_id: None,
+            target_id: None,
+            reason: "max_locked_targets".into(),
+            distance_m: None,
+            max_range_m: None,
+        }
+    );
+
+    let entity_err = target_lock_cap_rpc_error_with_ids(Some(893_101), Some(893_202), 3, true);
+    let (facts, _) = assert_dogma_rejected_wire_facts(
+        "dogmaIM",
+        "AddTarget",
+        None,
+        &entity_err,
+        "TargetingFailed",
+        UserErrorKey::TargetingAptitudeAlreadyFullyUtilized,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::TargetingFailed {
+            ship_id: Some(893_101),
+            target_id: Some(893_202),
+            reason: "max_locked_targets".into(),
+            distance_m: None,
+            max_range_m: None,
+        }
+    );
+}
+
+#[test]
+fn validate_load_ammo_module_in_snap_missing_module_emits_typed_facts() {
+    use crate::services::account_services::account_services_tests::test_ctx;
+    use eve_proto::{RejectionFacts, UserErrorKey};
+
+    let ctx = test_ctx();
+    let uid = 92_601_u64;
+    let char_id = 92_601_001_i64;
+    let corp_id = 98_201_061_i64;
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let ship_id = 1_926_000_100_i64;
+    let missing_mod_id = 1_926_000_999_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = uid;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = sys_id;
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let ammo_recheck_err = ctx
+        .db
+        .with_snapshot(|snap| {
+            crate::services::notify_emitters_seasons_tactical::validate_load_ammo_module_in_snap(
+                snap,
+                missing_mod_id,
+                char_id,
+                ship_id,
+            )
+        })
+        .expect_err("snapshot re-check on missing module must fail with ModuleNotFound");
+    let (facts, _) = assert_dogma_rejected_wire_facts(
+        "dogmaIM",
+        "LoadAmmo",
+        Some(char_id),
+        &ammo_recheck_err,
+        "ModuleNotFound",
+        UserErrorKey::ModuleNoLongerPresentForCharges,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ModuleNotFound {
+            module_id: missing_mod_id,
+            owner_entity_id: Some(ship_id),
+            type_id: None,
+        }
+    );
+}
+

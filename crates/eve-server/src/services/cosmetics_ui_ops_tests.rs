@@ -1130,3 +1130,139 @@ async fn cosmetics_events_living_world_admin_helpers_require_gm_role() {
     .await;
     assert_eq!(non_gm_int.unwrap_err().code, "InsufficientRole");
 }
+
+#[tokio::test]
+async fn cosmetics_events_gm_role_and_ship_not_in_space_emit_typed_facts() {
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+
+    let ctx = test_ctx();
+    let uid = 92_501_u64;
+    let char_id = 92_501_001_i64;
+    let corp_id = 98_201_051_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 1_925_000_100_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = uid;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+    });
+
+    fn assert_wire<'a>(
+        char_id: i64,
+        service: &str,
+        method: &str,
+        err: &'a eve_proto::BridgeRpcError,
+        expected_code: &str,
+        expected_key: UserErrorKey,
+    ) -> &'a RejectionFacts {
+        assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
+        let mapping = err.to_client_error_mapped(service, method);
+        assert!(
+            !mapping.used_unmapped_custom_info_fallback,
+            "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
+            err.code
+        );
+        let fr = crate::flight_recorder::FlightRecorder::new();
+        let (wire_err, used_fb) =
+            crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+                &fr,
+                Some(char_id),
+                service,
+                method,
+                err,
+            );
+        assert!(!used_fb);
+        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+        assert_eq!(wire_err, mapping.client_error);
+        match mapping.client_error {
+            ClientError::Rejected { key, .. } => {
+                assert_eq!(key, expected_key);
+                err.rejection_facts()
+                    .expect("migrated error must carry RejectionFacts")
+            }
+            other => panic!("expected ClientError::Rejected({expected_key:?}), got {other:?}"),
+        }
+    }
+
+    let mut session = auth_session(uid, char_id, corp_id, sys_id);
+    session.role = service_roles::ROLE_PLAYER_DEFAULT;
+    ctx.sync_session(&mut session);
+
+    let lod2_err = crate::services::cosmetics_events::materialize_system_lod2(&ctx, &session, &[])
+        .await
+        .expect_err("non-GM materialize_system_lod2 must fail");
+    let facts = assert_wire(
+        char_id,
+        "shipCosmeticsMgr",
+        "GiveSkin",
+        &lod2_err,
+        "InsufficientRole",
+        UserErrorKey::InsufficientRoles,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::InsufficientRole {
+            required_role_mask: service_roles::ROLE_GM_MASK,
+            actual_role_mask: session.role,
+            action: "materialize_system_lod2".into(),
+        }
+    );
+
+    let convoy_role_err = crate::services::cosmetics_events::interdict_convoy(&ctx, &session, &[])
+        .await
+        .expect_err("non-GM interdict_convoy must fail");
+    let facts = assert_wire(
+        char_id,
+        "shipCosmeticsMgr",
+        "GiveSkin",
+        &convoy_role_err,
+        "InsufficientRole",
+        UserErrorKey::InsufficientRoles,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::InsufficientRole {
+            required_role_mask: service_roles::ROLE_GM_MASK,
+            actual_role_mask: session.role,
+            action: "interdict_convoy".into(),
+        }
+    );
+
+    ctx.living_world.seed_default_convoys();
+    let mut gm_sess = auth_session(uid, char_id, corp_id, sys_id);
+    gm_sess.role = service_roles::ROLE_GM_MASK;
+    gm_sess.ship_id = Some(ship_id);
+    ctx.sync_session(&mut gm_sess);
+    let convoy_ship_err = crate::services::cosmetics_events::interdict_convoy(
+        &ctx,
+        &gm_sess,
+        &[PyRep::Integer(800_000_001)],
+    )
+    .await
+    .expect_err("GM interdict_convoy without spawned ship must fail");
+    let facts = assert_wire(
+        char_id,
+        "ship",
+        "LaunchDrones",
+        &convoy_ship_err,
+        "ShipNotInSpace",
+        UserErrorKey::CantShipNotPresent,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ShipNotInSpace {
+            ship_id,
+            char_id: Some(char_id),
+            solar_system_id: Some(sys_id),
+            action: "interdict_convoy".into(),
+        }
+    );
+}
+

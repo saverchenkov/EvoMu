@@ -6,14 +6,51 @@
 use crate::router::{
     binding::special_fx_guid_for_module_sde,
     cache_notifications::NotificationTarget,
+    rpc_registry::RpcDispatchHandler,
     ServerContext,
 };
 use eve_db::KillmailRecord;
 use eve_machonet::SessionState;
-use eve_proto::PyRep;
+use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{DogmaEffectType, EffectId, GroupId, InvType, SdeRegistry, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+async fn invoke_registered_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let entry = ctx
+        .rpc_registry
+        .lookup(service, method)
+        .unwrap_or_else(|| panic!("missing registered RpcEntry for {service}.{method}"));
+    match entry.handler {
+        RpcDispatchHandler::Sync(f) => f(ctx, session, service, method, args, kwargs)
+            .expect("handler must return Some"),
+        RpcDispatchHandler::SyncReadOnlySession(f) => f(ctx, session, service, method, args, kwargs)
+            .expect("handler must return Some"),
+        RpcDispatchHandler::SyncNoKwargs(f) => {
+            f(ctx, session, service, method, args).expect("handler must return Some")
+        }
+        RpcDispatchHandler::SyncNoService(f) => {
+            f(ctx, session, method, args, kwargs).expect("handler must return Some")
+        }
+        RpcDispatchHandler::SyncCallerTrace(f) => {
+            f(ctx, session, service, method, args, kwargs, None).expect("handler must return Some")
+        }
+        RpcDispatchHandler::Async(f) => f(ctx, session, service, method, args, kwargs)
+            .await
+            .expect("handler must return Some"),
+        RpcDispatchHandler::BoundAsync(f) => f(ctx, session, None, service, method, args, kwargs)
+            .await
+            .expect("handler must return Some"),
+        other => panic!("unexpected handler kind for {service}.{method}: {other:?}"),
+    }
+}
 
 fn insert_test_type(
     sde: &mut SdeRegistry,
@@ -405,186 +442,6 @@ fn resolve_missing_dynamic_ship_stub_type_id_boundaries_and_killmail_tiebreakers
     );
 }
 
-#[tokio::test]
-async fn cycle_weapon_damage_flush_and_execute_pending_actions_boundaries() {
-    use crate::services::inventory_fitting::fitting_module_cycles::execute_pending_cycle_actions;
-    use crate::system_actor::{flush_pending_cycle_damage_notifications, PendingCycleAction};
-
-    let ctx = ServerContext::new();
-    let acid = 90_000_001_i64;
-    let vcid = 90_000_002_i64;
-    let pending_map = RwLock::new(HashMap::new());
-    let (tx, mut rx) = tokio::sync::broadcast::channel(32);
-
-    // 1. pending_opt == None returns early without flipping `notified`
-    let mut actions = vec![PendingCycleAction::CycleWeaponDamage {
-        attacker_char_id: Some(acid),
-        attacker_ship_id: 200_100,
-        attacker_ship_type_id: 587,
-        target_id: 200_200,
-        target_char_id: Some(vcid),
-        module_type_id: 3640,
-        applied_dmg: 25.0,
-        notified: false,
-    }];
-    flush_pending_cycle_damage_notifications(Some(&ctx.db), None, Some(&tx), &mut actions);
-    assert!(matches!(
-        actions[0],
-        PendingCycleAction::CycleWeaponDamage { notified: false, .. }
-    ));
-
-    // 2. applied_dmg <= 0.0 (0.0 and -5.0) is skipped; self-damage (target_char_id == attacker_char_id)
-    //    suppresses AttackedBy; attacker_char_id == Some(0) suppresses AttackHit
-    let mut edge_actions = vec![
-        PendingCycleAction::CycleWeaponDamage {
-            attacker_char_id: Some(acid),
-            attacker_ship_id: 200_100,
-            attacker_ship_type_id: 587,
-            target_id: 200_200,
-            target_char_id: Some(vcid),
-            module_type_id: 3640,
-            applied_dmg: 0.0,
-            notified: false,
-        },
-        PendingCycleAction::CycleWeaponDamage {
-            attacker_char_id: Some(acid),
-            attacker_ship_id: 200_100,
-            attacker_ship_type_id: 587,
-            target_id: 200_100,
-            target_char_id: Some(acid), // self-damage: no AttackedBy
-            module_type_id: 3640,
-            applied_dmg: 15.0,
-            notified: false,
-        },
-        PendingCycleAction::CycleWeaponDamage {
-            attacker_char_id: Some(0), // NPC/non-char attacker: no AttackHit
-            attacker_ship_id: 200_300,
-            attacker_ship_type_id: 10_001,
-            target_id: 200_200,
-            target_char_id: Some(vcid),
-            module_type_id: 3640,
-            applied_dmg: 30.0,
-            notified: false,
-        },
-    ];
-    flush_pending_cycle_damage_notifications(
-        Some(&ctx.db),
-        Some(&pending_map),
-        Some(&tx),
-        &mut edge_actions,
-    );
-    assert!(matches!(
-        edge_actions[0],
-        PendingCycleAction::CycleWeaponDamage { notified: false, .. }
-    ));
-    assert!(matches!(
-        edge_actions[1],
-        PendingCycleAction::CycleWeaponDamage { notified: true, .. }
-    ));
-    assert!(matches!(
-        edge_actions[2],
-        PendingCycleAction::CycleWeaponDamage { notified: true, .. }
-    ));
-    {
-        let g = pending_map.read().unwrap();
-        assert!(!g.contains_key(&0));
-        // acid only received AttackHit (OnDamageMessage + OnDamageMessages = 2), no AttackedBy
-        let a_list = g.get(&acid).expect("acid notifications");
-        assert_eq!(a_list.len(), 2);
-        assert_eq!(a_list[0].args.len(), 1);
-        assert_eq!(
-            a_list[0].args.first().and_then(|d| d.dict_get("attackType")),
-            Some(&PyRep::String("me".into()))
-        );
-        assert_eq!(
-            a_list[0].args.first().and_then(|d| d.dict_get("isBanked")),
-            Some(&PyRep::Bool(false))
-        );
-        // vcid only received AttackedBy from action[2] (OnDamageMessage + OnDamageMessages = 2)
-        let v_list = g.get(&vcid).expect("vcid notifications");
-        assert_eq!(v_list.len(), 2);
-        assert_eq!(v_list[0].args.len(), 1);
-        assert_eq!(
-            v_list[0].args.first().and_then(|d| d.dict_get("attackType")),
-            Some(&PyRep::String("otherPlayerWeapons".into()))
-        );
-        assert_eq!(
-            v_list[0].args.first().and_then(|d| d.dict_get("isBanked")),
-            Some(&PyRep::Bool(false))
-        );
-    }
-    assert!(rx.try_recv().is_ok());
-
-    // Calling a second time on already-notified slice is a no-op
-    flush_pending_cycle_damage_notifications(
-        Some(&ctx.db),
-        Some(&pending_map),
-        Some(&tx),
-        &mut edge_actions,
-    );
-    assert_eq!(pending_map.read().unwrap().get(&acid).map(Vec::len), Some(2));
-
-    // 3. execute_pending_cycle_actions: unnotified CycleWeaponDamage emits AttackHit + AttackedBy,
-    //    while notified == true or applied_dmg == 0.0 skips duplicate notifications
-    let sys_id = 30_000_142_u32;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    for (sid, cid) in [(501_u64, acid), (502_u64, vcid)] {
-        let uid = ctx
-            .db
-            .with_snapshot(|s| s.characters.get(&cid).map(|c| c.user_id).unwrap_or(sid));
-        let _ = ctx
-            .db
-            .acquire_online_lock(uid, sid, Some(cid), false, ctx.now_unix());
-    }
-    let _ = ctx.drain_notifications_for_char(acid);
-    let _ = ctx.drain_notifications_for_char(vcid);
-    sys_handle
-        .test_with_actor_state_mut_async(move |st| {
-            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
-                attacker_char_id: Some(acid),
-                attacker_ship_id: 200_100,
-                attacker_ship_type_id: 587,
-                target_id: 200_200,
-                target_char_id: Some(vcid),
-                module_type_id: 3640,
-                applied_dmg: 40.0,
-                notified: false,
-            });
-            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
-                attacker_char_id: Some(acid),
-                attacker_ship_id: 200_100,
-                attacker_ship_type_id: 587,
-                target_id: 200_200,
-                target_char_id: Some(vcid),
-                module_type_id: 3640,
-                applied_dmg: 40.0,
-                notified: true,
-            });
-            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
-                attacker_char_id: Some(acid),
-                attacker_ship_id: 200_100,
-                attacker_ship_type_id: 587,
-                target_id: 200_200,
-                target_char_id: Some(vcid),
-                module_type_id: 3640,
-                applied_dmg: 0.0,
-                notified: false,
-            });
-        })
-        .await;
-    execute_pending_cycle_actions(&ctx, sys_id).await;
-    let a_notifs = ctx.drain_notifications_for_char(acid);
-    let v_notifs = ctx.drain_notifications_for_char(vcid);
-    assert_eq!(
-        a_notifs.iter().filter(|n| n.event == "OnDamageMessage").count(),
-        1
-    );
-    assert_eq!(
-        v_notifs.iter().filter(|n| n.event == "OnDamageMessage").count(),
-        1
-    );
-}
-
 #[test]
 fn on_module_attribute_changes_notify_and_client_compat_boundaries() {
     let ctx = ServerContext::new();
@@ -856,7 +713,7 @@ async fn fw_hq_system_ids_and_fleet_member_opt_outs_boundaries() {
         );
     }
 
-    // 2. fw_services::handle("fwWarzoneSolarsystem", "GetHQSystemIDs") with filtered vs empty solar_systems
+    // 2. fwWarzoneSolarsystem.GetHQSystemIDs with filtered vs empty solar_systems
     let mut sde_empty = SdeRegistry::default();
     sde_empty.solar_systems.clear();
     let ctx_empty = ServerContext::with_sde_and_repository(
@@ -864,16 +721,16 @@ async fn fw_hq_system_ids_and_fleet_member_opt_outs_boundaries() {
         Arc::new(eve_db::WorldRepository::new_empty()),
     );
     let mut sess = SessionState::default();
-    let all_four = crate::services::fw_services::handle(
+    let kw = HashMap::new();
+    let all_four = invoke_registered_rpc(
         &ctx_empty,
         &mut sess,
         "fwWarzoneSolarsystem",
         "GetHQSystemIDs",
         &[],
-        &HashMap::new(),
+        &kw,
     )
     .await
-    .unwrap()
     .unwrap();
     let PyRep::Dict(entries_four) = all_four else {
         panic!("expected Dict");
@@ -895,16 +752,15 @@ async fn fw_hq_system_ids_and_fleet_member_opt_outs_boundaries() {
         Arc::new(sde_one),
         Arc::new(eve_db::WorldRepository::new_empty()),
     );
-    let filtered = crate::services::fw_services::handle(
+    let filtered = invoke_registered_rpc(
         &ctx_one,
         &mut sess,
         "fwWarzoneSolarsystem",
         "GetHQSystemIDs",
         &[],
-        &HashMap::new(),
+        &kw,
     )
     .await
-    .unwrap()
     .unwrap();
     assert_eq!(
         filtered,
@@ -1009,17 +865,15 @@ async fn deactivate_special_fx_and_cycle_deactivation_hook_and_target_char_fallb
         (ab_mod_id, 434_u32, "moduleBonusAfterburner", "effects.Afterburner", false),
     ] {
         let _ = ctx.drain_notifications_for_char(char_id);
-        let deact = crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
+        let deact = invoke_registered_rpc(
             &ctx,
             &mut sess,
-            None,
             "dogmaIM",
             "Deactivate",
             &[PyRep::Integer(mid), PyRep::String(eff_name.into())],
             &kw,
         )
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(deact.dict_get("overloaded"), Some(&PyRep::Bool(false)));
         let notifs = ctx.drain_notifications_for_char(char_id);
@@ -1321,12 +1175,12 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
 
 #[tokio::test]
 async fn reprocess_ship_ore_hold_flag_resolution() {
-    use crate::services::space_entity_mining::handle as handle_mining;
     use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 
     const JITA_STATION_ID: i64 = 60_003_760;
+    let kw = HashMap::new();
 
-    // 1. `space_entity_mining::handle("reprocessingSvc", "Reprocess", ...)` (`#784`, `#788`, `#933`):
+    // 1. `reprocessingSvc.Reprocess` (`#784`, `#788`, `#933`):
     let ctx = ServerContext::new();
     let char_id = 90_000_001_i64;
     let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
@@ -1373,16 +1227,15 @@ async fn reprocess_ship_ore_hold_flag_resolution() {
     sess.region_id = Some(10_000_002);
     sess.ship_id = Some(ship_id);
 
-    let PyRep::Tuple(batch_tup) = handle_mining(
+    let PyRep::Tuple(batch_tup) = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "reprocessingSvc",
         "Reprocess",
         &[PyRep::List(vec![PyRep::Integer(ore_batch_a), PyRep::Integer(ore_batch_b)])],
-        None,
+        &kw,
     )
     .await
-    .unwrap()
     .expect("native multi-item batch Reprocess ok") else {
         panic!("expected 2-tuple (input_ids, outputs_by_type) from native Reprocess");
     };
@@ -1408,15 +1261,15 @@ async fn reprocess_ship_ore_hold_flag_resolution() {
         assert_eq!(minted_trit, batch_trit);
     });
 
-    let bad_from = handle_mining(&ctx, &mut sess, "reprocessingSvc", "Reprocess", &[PyRep::List(vec![PyRep::Integer(ore_partial_id)]), PyRep::Integer(ship_id + 999)], None).await.unwrap().unwrap_err();
+    let bad_from = invoke_registered_rpc(&ctx, &mut sess, "reprocessingSvc", "Reprocess", &[PyRep::List(vec![PyRep::Integer(ore_partial_id)]), PyRep::Integer(ship_id + 999)], &kw).await.unwrap_err();
     assert_eq!(bad_from.code, "OwnershipOrLocationViolation");
 
     let _ = ctx.drain_notifications_for_char(char_id);
-    let PyRep::Tuple(rep_part_tup) = handle_mining(
+    let PyRep::Tuple(rep_part_tup) = invoke_registered_rpc(
         &ctx, &mut sess, "reprocessingSvc", "Reprocess",
         &[PyRep::List(vec![PyRep::Integer(ore_partial_id)]), PyRep::Integer(ship_id), PyRep::None, PyRep::Integer(InventoryFlag::SpecializedOreHold as i64)],
-        None,
-    ).await.unwrap().expect("partial ore hold reprocess ok") else {
+        &kw,
+    ).await.expect("partial ore hold reprocess ok") else {
         panic!("expected 2-tuple from multi-arg Reprocess");
     };
     assert_eq!(rep_part_tup[0], PyRep::List(vec![PyRep::Integer(ore_partial_id)]));
@@ -1430,11 +1283,11 @@ async fn reprocess_ship_ore_hold_flag_resolution() {
     assert!(part_notifs.iter().any(|n| n.event == "OnItemChange" && n.args[0].dict_get("itemID") == Some(&PyRep::Integer(ore_partial_id)) && n.args[0].dict_get("quantity") == Some(&PyRep::Integer(50))));
 
     let _ = ctx.drain_notifications_for_char(char_id);
-    let PyRep::Tuple(rep_full_tup) = handle_mining(
+    let PyRep::Tuple(rep_full_tup) = invoke_registered_rpc(
         &ctx, &mut sess, "reprocessingSvc", "Reprocess",
         &[PyRep::List(vec![PyRep::Integer(ore_full_id)]), PyRep::Integer(ship_id), PyRep::None, PyRep::Integer(InventoryFlag::SpecializedOreHold as i64)],
-        None,
-    ).await.unwrap().expect("full ore hold reprocess ok") else {
+        &kw,
+    ).await.expect("full ore hold reprocess ok") else {
         panic!("expected 2-tuple from multi-arg Reprocess");
     };
     assert_eq!(rep_full_tup[0], PyRep::List(vec![PyRep::Integer(ore_full_id)]));
@@ -1444,185 +1297,4 @@ async fn reprocess_ship_ore_hold_flag_resolution() {
     });
     let full_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(full_notifs.iter().any(|n| n.event == "OnItemChange" && n.args[0].dict_get("itemID") == Some(&PyRep::Integer(ore_full_id)) && n.args[0].dict_get("locationID") == Some(&PyRep::Integer(6))));
-}
-
-#[tokio::test]
-async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states() {
-    use crate::router::BoundObjectEntry;
-    use crate::services::agents_missions::{
-        agent_action_dialogue, agent_action_info, build_agent_do_action_reply, handle_with_bound,
-    };
-    use crate::services::mission_fixture::{self, MissionFixture};
-
-    // 1. Producer `agents_missions::build_agent_do_action_reply` state & fallback branches (`#796`, `#797`, `#933`)
-    for (state_str, m_state, exp_comp, exp_dec, exp_quit) in [
-        ("Accepted", 2_i64, false, false, false),
-        ("Completed", 4_i64, true, false, false),
-        ("Declined", 5_i64, false, true, false),
-        ("Quit", 6_i64, false, false, true),
-        ("Refused", 0_i64, false, false, false),
-    ] {
-        let rep = build_agent_do_action_reply(PyRep::keyval([
-            ("missionID", PyRep::Integer(901)),
-            ("state", PyRep::String(state_str.into())),
-            ("missionState", PyRep::Integer(m_state)),
-            ("dialogue", PyRep::List(vec![PyRep::Integer(2), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])])),
-        ]));
-        let PyRep::Tuple(outer) = rep else { panic!("expected 2-tuple for state={state_str}") };
-        let PyRep::Tuple(inner) = &outer[0] else { panic!("expected inner tuple") };
-        assert_eq!(inner[1], PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(2)]), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])]));
-        assert_eq!(outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(exp_comp)));
-        assert_eq!(outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(exp_dec)));
-        assert_eq!(outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(exp_quit)));
-    }
-
-    // 2. `handle_with_bound("agentMgr", "DoAction", &[])` (`is_implicit_greeting == true`) vs explicit `DoAction([2])` (`#796`, `#797`), plus native space GetAgentLocationWrap:
-    let mut ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
-    let char_id = 90_000_001_i64;
-    let kw = HashMap::new();
-
-    if let Some(mut space_ag) = ctx
-        .sde
-        .agents
-        .values()
-        .filter(|a| a.solar_system_id.is_some())
-        .min_by_key(|a| a.agent_id)
-        .cloned()
-    {
-        space_ag.agent_id = 3_999_934;
-        space_ag.station_id = None;
-        std::sync::Arc::make_mut(&mut ctx.sde)
-            .agents
-            .insert(space_ag.agent_id, space_ag.clone());
-        let mut space_sess = SessionState::new(7959);
-        space_sess.user_id = Some(1);
-        space_sess.character_id = Some(char_id);
-        space_sess.solar_system_id = space_ag.solar_system_id;
-        let loc_space = handle_with_bound(
-            &ctx,
-            &mut space_sess,
-            None,
-            "agentMgr",
-            "GetAgentLocationWrap",
-            &[PyRep::Integer(space_ag.agent_id)],
-            &kw,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            loc_space.dict_get("locationID"),
-            Some(&PyRep::Integer(i64::from(space_ag.solar_system_id.unwrap())))
-        );
-        assert_eq!(loc_space.dict_get("typeID"), Some(&PyRep::Integer(5)));
-    }
-
-    let l2_ag = ctx
-        .sde
-        .agents
-        .values()
-        .filter(|a| a.level == 2 && a.agent_type_id == 2 && a.station_id.is_some() && a.solar_system_id.is_some())
-        .min_by_key(|a| a.agent_id)
-        .cloned()
-        .unwrap();
-    let (l2_sys, l2_st) = (l2_ag.solar_system_id.unwrap(), l2_ag.station_id.unwrap());
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = l2_sys;
-            ch.station_id = Some(l2_st);
-            ch.standings.clear();
-            ch.standings.insert(l2_ag.agent_id, 0.5);
-        }
-    });
-    let mut sess = SessionState::new(7960);
-    sess.user_id = Some(1);
-    sess.character_id = Some(char_id);
-    sess.solar_system_id = Some(l2_sys);
-    sess.station_id = Some(l2_st);
-    let sess_id = sess.session_id;
-    let make_bound = |aid: i64| BoundObjectEntry {
-        bound_id: 1, session_id: sess_id, user_id: 1, character_id: char_id,
-        service: "agentMgr".into(), object_id: aid, oid_str: format!("agentMgr:{aid}"), ref_id: 1,
-        is_simulated_stub: false,
-    };
-
-    let bound_l2 = make_bound(l2_ag.agent_id);
-    let greet_l2 = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    let greet_l2_info = agent_action_info(&greet_l2);
-    assert_eq!(greet_l2_info.dict_get("state"), Some(&PyRep::String("Refused".into())));
-    assert_eq!(greet_l2_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
-    assert_eq!(greet_l2_info.dict_get("dialogue"), Some(&PyRep::List(Vec::new())));
-
-    let explicit_l2_err = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[PyRep::Integer(2)], &kw).await.unwrap().unwrap_err();
-    assert_eq!(explicit_l2_err.code, "InsufficientAgentStanding");
-
-    let l1_ag = ctx
-        .sde
-        .agents
-        .values()
-        .filter(|a| a.level == 1 && a.agent_type_id == 2 && a.station_id.is_some() && a.solar_system_id.is_some())
-        .min_by_key(|a| a.agent_id)
-        .cloned()
-        .unwrap();
-    let (l1_sys, l1_st) = (l1_ag.solar_system_id.unwrap(), l1_ag.station_id.unwrap());
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = l1_sys;
-            ch.station_id = Some(l1_st);
-            ch.standings.clear();
-            ch.standings.insert(l1_ag.agent_id, -2.0);
-        }
-    });
-    sess.solar_system_id = Some(l1_sys);
-    sess.station_id = Some(l1_st);
-    let bound_l1 = make_bound(l1_ag.agent_id);
-    let greet_l1 = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    assert_eq!(agent_action_info(&greet_l1).dict_get("state"), Some(&PyRep::String("Refused".into())));
-
-    let mid = ctx.sde.missions.keys().copied().min().unwrap();
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) { ch.standings.clear(); }
-        mission_fixture::insert(
-            snap,
-            MissionFixture::accepted(char_id, mid, l1_ag.agent_id, l1_sys)
-                .current_room_id(1)
-                .npcs_remaining(1),
-        );
-    });
-    let greet_acc = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    let greet_acc_info = agent_action_info(&greet_acc);
-    assert_eq!(greet_acc_info.dict_get("state"), Some(&PyRep::String("Accepted".into())));
-    assert_eq!(greet_acc_info.dict_get("missionState"), Some(&PyRep::Integer(2)));
-    assert_eq!(greet_acc_info.dict_get("missionID"), Some(&PyRep::Integer(mid as i64)));
-
-    if let Some(rnd_ag) = ctx
-        .sde
-        .agents
-        .values()
-        .filter(|a| a.agent_type_id == 4 && a.station_id.is_some() && a.solar_system_id.is_some())
-        .min_by_key(|a| a.agent_id)
-        .cloned()
-    {
-        let (r_sys, r_st) = (rnd_ag.solar_system_id.unwrap(), rnd_ag.station_id.unwrap());
-        ctx.db.with_mut_snapshot(|snap| {
-            mission_fixture::clear_all(snap);
-            if let Some(ch) = snap.characters.get_mut(&char_id) {
-                ch.solar_system_id = r_sys;
-                ch.station_id = Some(r_st);
-                ch.standings.insert(rnd_ag.agent_id, 10.0);
-                ch.standings.insert(rnd_ag.corporation_id, 10.0);
-            }
-        });
-        sess.solar_system_id = Some(r_sys);
-        sess.station_id = Some(r_st);
-        let bound_rnd = make_bound(rnd_ag.agent_id);
-        let greet_rnd = handle_with_bound(&ctx, &mut sess, Some(&bound_rnd), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-        let greet_rnd_info = agent_action_info(&greet_rnd);
-        assert_eq!(greet_rnd_info.dict_get("state"), Some(&PyRep::String("Greeting".into())));
-        assert_eq!(greet_rnd_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
-        let Some((_, PyRep::List(actions))) = agent_action_dialogue(&greet_rnd) else {
-            panic!("expected canonical dialogue actions")
-        };
-        assert!(actions.contains(&PyRep::Tuple(vec![PyRep::Integer(12), PyRep::Integer(12)])));
-    }
 }

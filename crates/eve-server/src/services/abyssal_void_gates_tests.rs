@@ -1552,3 +1552,150 @@ async fn abyssal_and_void_gates_record_session_arrival_jump_and_rollback_on_wake
         ))
     );
 }
+
+#[tokio::test]
+async fn filament_jump_timers_and_warp_phase_emit_typed_facts() {
+    use crate::services::account_services::account_services_tests::test_ctx;
+    use crate::services::sov_gameplay::is_claimable_nullsec_system;
+    use eve_db::clock::VirtualServerClock;
+    use eve_destiny::WarpPhase;
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+    use eve_sde::SolarSystem;
+    use std::sync::Arc;
+
+    let mut ctx = test_ctx();
+    let fixed_now = 1_800_000_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(fixed_now)));
+
+    let sys_id = if let Some(s) = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .map(|s| s.solar_system_id)
+    {
+        s
+    } else {
+        let s = 30_092_101_u32;
+        Arc::make_mut(&mut ctx.sde).solar_systems.insert(
+            s,
+            SolarSystem {
+                solar_system_id: s,
+                constellation_id: 20_992_101,
+                region_id: 10_992_101,
+                name: "NullsecTest".into(),
+                security_status: -0.5,
+                radius: 1e12,
+                galactic_pos_ly: [0.0; 3],
+                planet_ids: vec![],
+                stations: vec![],
+                wormhole_class_id: None,
+            },
+        );
+        s
+    };
+    let char_id = 92_401_001_i64;
+    let ship_id = 1_924_000_301_i64;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    fn assert_wire<'a>(
+        char_id: i64,
+        err: &'a eve_proto::BridgeRpcError,
+        expected_code: &str,
+        expected_key: UserErrorKey,
+    ) -> &'a RejectionFacts {
+        assert_eq!(err.code, expected_code);
+        let mapping = err.to_client_error_mapped("voidSpaceMgr", "VoidSpacePlayerJump");
+        assert!(!mapping.used_unmapped_custom_info_fallback);
+        let fr = crate::flight_recorder::FlightRecorder::new();
+        let (wire_err, used_fb) =
+            crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+                &fr,
+                Some(char_id),
+                "voidSpaceMgr",
+                "VoidSpacePlayerJump",
+                err,
+            );
+        assert!(!used_fb);
+        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+        assert_eq!(wire_err, mapping.client_error);
+        match mapping.client_error {
+            ClientError::Rejected { key, .. } => {
+                assert_eq!(key, expected_key);
+                err.rejection_facts()
+                    .expect("migrated error must carry RejectionFacts")
+            }
+            other => panic!("expected ClientError::Rejected({expected_key:?}), got {other:?}"),
+        }
+    }
+
+    // sp6_lifecycle: WeaponsTimerActive
+    {
+        let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
+        cw.trigger_weapon_timer(char_id, fixed_now);
+    }
+    let weap_err =
+        crate::sp6_lifecycle::require_ship_ready_for_filament_jump(&ctx, char_id, ship_id, sys_id)
+            .expect_err("active weapons timer must block filament jump");
+    let facts = assert_wire(
+        char_id,
+        &weap_err,
+        "WeaponsTimerActive",
+        UserErrorKey::CantJumpAfterAggression,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::WeaponsTimerActive {
+            char_id,
+            action: "filament_activate".into(),
+            timer_kind: "weapons".into(),
+        }
+    );
+
+    // sp6_lifecycle: ShipInWarp preserving exact WarpPhase label
+    {
+        let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
+        cw.get_or_create(char_id).weapon_timer_until_unix = 0;
+    }
+    for (phase, expected_label) in [
+        (WarpPhase::Aligning, "Aligning"),
+        (WarpPhase::Cruising, "Cruising"),
+    ] {
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: ship_id,
+                type_id: 587,
+                position: DVec3::new(100_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 40.0,
+                speed_fraction: 1.0,
+                mode: MovementMode::Warp {
+                    origin: DVec3::ZERO,
+                    destination: DVec3::new(1_000_000_000.0, 0.0, 0.0),
+                    warp_speed_au_s: 3.0,
+                    total_distance: 1_000_000_000.0,
+                    phase,
+                    elapsed_warp_time: 1.0,
+                },
+            })
+            .await;
+        let warp_err = crate::sp6_lifecycle::require_ship_ready_for_filament_jump(
+            &ctx, char_id, ship_id, sys_id,
+        )
+        .expect_err("warp phase must block filament jump");
+        let facts = assert_wire(char_id, &warp_err, "ShipInWarp", UserErrorKey::ShipInWarp);
+        assert_eq!(
+            facts,
+            &RejectionFacts::ShipInWarp {
+                ship_id: Some(ship_id),
+                action: "filament_activate".into(),
+                warp_phase: Some(expected_label.into()),
+            }
+        );
+        let _ = sys_handle.remove_ball(ship_id).await;
+    }
+}
+

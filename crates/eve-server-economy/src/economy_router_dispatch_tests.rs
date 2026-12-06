@@ -1255,9 +1255,242 @@ async fn compute_required_hypercores_and_multi_sell_tombstones() {
         );
     }
 
-    let ctx = test_ctx();
+    const HYPERCORE_TYPE_ID: u32 = 52_568;
+    let mut ctx = test_ctx();
     let char_id = 90_000_001_i64;
     let station_id = JITA_STATION_ID;
+    let (uid, corp_id) = ctx.db.with_snapshot(|s| {
+        (s.characters[&char_id].user_id, s.characters[&char_id].corporation_id)
+    });
+    let low_price_tid = 900_787_u32;
+    std::sync::Arc::make_mut(&mut ctx.sde).types.insert(
+        low_price_tid,
+        eve_sde::InvType {
+            type_id: low_price_tid,
+            group_id: 25,
+            category_id: 6,
+            name: "LowPriceRaffleShip".to_string(),
+            mass: 1.0,
+            volume: 1.0,
+            capacity: 0.0,
+            radius: 1.0,
+            base_price: 1.0,
+            published: true,
+            portion_size: 1,
+            market_group_id: None,
+            race_id: None,
+            faction_id: None,
+            variation_parent_type_id: None,
+            description_id: None,
+            icon_id: None,
+            graphic_id: None,
+            sound_id: None,
+            meta_group_id: None,
+            meta_level: None,
+            tech_level: None,
+            default_effect_id: None,
+            description: String::new(),
+            effect_ids: vec![],
+            default_attributes: HashMap::new(),
+        },
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.market_history.clear();
+        snap.market_orders.clear();
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            ch.solar_system_id = 30_000_142;
+        }
+    });
+    let mut gm_sess = SessionState::new(7870);
+    gm_sess.user_id = Some(uid);
+    gm_sess.character_id = Some(char_id);
+    gm_sess.corporation_id = Some(corp_id);
+    gm_sess.station_id = Some(station_id);
+    gm_sess.solar_system_id = Some(30_000_142);
+    gm_sess.role = ServerContext::ROLE_GM_CANONICAL_MASK;
+    let kw = HashMap::new();
+    for (val, tickets, exp) in [
+        (1_000.0, 8_i64, 1_i64),
+        (6_999_999.0, 16, 1),
+        (7_000_000.0, 48, 1),
+        (13_999_999.0, 512, 1),
+        (14_000_000.0, 8, 2),
+        (20_999_999.0, 16, 2),
+        (21_000_000.0, 48, 3),
+    ] {
+        let ticket_price = val / (tickets as f64);
+        let seeded = ctx
+            .dispatch_rpc(
+                &mut gm_sess,
+                "raffleMgr",
+                None,
+                "character_Seeding",
+                &[
+                    PyRep::Integer(char_id),
+                    PyRep::Integer(1),
+                    PyRep::Integer(i64::from(low_price_tid)),
+                    PyRep::Integer(tickets),
+                    PyRep::Real(ticket_price),
+                ],
+                &kw,
+                None,
+            )
+            .await
+            .expect("character_Seeding ok");
+        let PyRep::List(entries) = seeded else {
+            panic!("expected List from character_Seeding");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].dict_get("hypercores_used"),
+            Some(&PyRep::Integer(exp)),
+            "val={val}, tickets={tickets} must require {exp} HyperCores"
+        );
+    }
+    let mut player_sess = gm_sess.clone();
+    player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
+    for (idx, (val, tickets, exp)) in [
+        (13_999_999.0, 512_i64, 1_i32),
+        (14_000_000.0, 8, 2),
+        (20_999_999.0, 16, 2),
+        (21_000_000.0, 48, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item_id = 990_787_100 + idx as i64;
+        let cores_id = 990_787_200 + idx as i64;
+        let ticket_price = val / (tickets as f64);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.retain(|_, it| !(it.owner_id == char_id && it.type_id == HYPERCORE_TYPE_ID));
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id: low_price_tid,
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            if exp > 1 {
+                snap.items.insert(
+                    cores_id,
+                    InventoryItemRecord {
+                        item_id: cores_id,
+                        type_id: HYPERCORE_TYPE_ID,
+                        owner_id: char_id,
+                        location_id: station_id,
+                        flag: InventoryFlag::Hangar,
+                        quantity: exp - 1,
+                        singleton: false,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+        let short_err = ctx
+            .dispatch_rpc(
+                &mut player_sess,
+                "raffleProxy",
+                None,
+                "CreateRaffle",
+                &[PyRep::Integer(item_id), PyRep::Integer(tickets), PyRep::Real(ticket_price)],
+                &kw,
+                None,
+            )
+            .await
+            .expect_err("CreateRaffle with exp - 1 HyperCores must fail");
+        assert_eq!(short_err.code, "InsufficientHyperCores");
+
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                cores_id,
+                InventoryItemRecord {
+                    item_id: cores_id,
+                    type_id: HYPERCORE_TYPE_ID,
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: exp,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let raffle_id = ctx
+            .dispatch_rpc(
+                &mut player_sess,
+                "raffleProxy",
+                None,
+                "CreateRaffle",
+                &[PyRep::Integer(item_id), PyRep::Integer(tickets), PyRep::Real(ticket_price)],
+                &kw,
+                None,
+            )
+            .await
+            .expect("CreateRaffle with exact exp HyperCores ok");
+        let raffle_kv = ctx
+            .dispatch_rpc(
+                &mut player_sess,
+                "raffleProxy",
+                None,
+                "GetRaffle",
+                &[raffle_id],
+                &kw,
+                None,
+            )
+            .await
+            .expect("GetRaffle ok");
+        assert_eq!(raffle_kv.dict_get("hypercores_used"), Some(&PyRep::Integer(i64::from(exp))));
+    }
+    for bad_tickets in [0_i64, 1, 7, 9, 32, 513] {
+        let err = ctx
+            .dispatch_rpc(
+                &mut player_sess,
+                "raffleProxy",
+                None,
+                "CreateRaffle",
+                &[
+                    PyRep::Integer(990_787_999),
+                    PyRep::Integer(bad_tickets),
+                    PyRep::Real(1_750_000.0),
+                ],
+                &kw,
+                None,
+            )
+            .await
+            .expect_err("invalid ticket_count must fail");
+        assert_eq!(err.code, "InvalidRaffleTicketCount");
+    }
+    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = ctx
+            .dispatch_rpc(
+                &mut player_sess,
+                "raffleProxy",
+                None,
+                "CreateRaffle",
+                &[
+                    PyRep::Integer(990_787_999),
+                    PyRep::Integer(8),
+                    PyRep::Real(bad_val),
+                ],
+                &kw,
+                None,
+            )
+            .await
+            .expect_err("invalid ticket price must fail");
+        assert_eq!(err.code, "InvalidTicketPrice");
+    }
+
     let (sell_stack_id, sell_single_id, sell_part_id) = ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.station_id = Some(station_id);
