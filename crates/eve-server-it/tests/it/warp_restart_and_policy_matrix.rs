@@ -10,6 +10,7 @@
 
 use crate::common::{
     borrow_wire_harness, gm_pilot_in_space, new_wire_harness, pin_clock, teardown_guard,
+    wrap_wire_harness,
 };
 use eve_destiny::wire::{decode_add_balls, DST_BALL_WARP};
 use eve_destiny::{Ball, MovementMode, WarpPhase, AU_METERS};
@@ -1849,5 +1850,216 @@ async fn deferred_post_warp_action_lifecycle_cleanup_and_side_effects() {
     assert!(
         !sys.is_active_warp(pilot.ship_id) && sys.warp_provenance(pilot.ship_id).is_none(),
         "CmdGotoBookmark (<150km) cancelling Aligning must clear active_warps and provenance immediately before stepping"
+    );
+}
+
+#[tokio::test]
+async fn warp_exit_after_advance_clock_emits_subwarp_set_ball_velocity_after_stop() {
+    let ctx = Arc::new(
+        ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()),
+    );
+    pin_clock(&ctx);
+    let _guard = teardown_guard(&ctx);
+    let kw = HashMap::new();
+    let perimeter_sys_id = 30_000_144_u32;
+
+    let pilot = gm_pilot_in_space(&ctx, 91_789, 90_991_789, VENTURE_TYPE_ID, perimeter_sys_id).await;
+    let ship_id = pilot.ship_id;
+    let char_id = pilot.char_id;
+    let beyonce = pilot.beyonce;
+    let sys = ctx.systems.get_or_spawn(perimeter_sys_id);
+
+    let (_, ship_init) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+    let max_subwarp_v = ship_init.max_velocity;
+    let origin = ship_init.position;
+    let belt_pos = origin + DVec3::new(15.0 * AU_METERS, 0.0, 0.0);
+
+    let (origin_beacon_id, belt_beacon_id) = ctx.db.with_mut_snapshot(|snap| {
+        (snap.alloc_entity_id(), snap.alloc_entity_id())
+    });
+    for (id, pos) in [(origin_beacon_id, origin), (belt_beacon_id, belt_pos)] {
+        sys.spawn_ball(Ball {
+            id,
+            type_id: 15,
+            position: pos,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1.0e12,
+            radius: 500.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        })
+        .await
+        .unwrap();
+    }
+
+    let extract_exit_batch_actions = |frames: &[ClientWireFrame], target_ship_id: i64| -> Option<Vec<(String, Vec<PyRep>)>> {
+        for frame in frames {
+            if !matches!(&frame.kind, ClientWireFrameKind::DoDestinyUpdate { .. }) {
+                continue;
+            }
+            let batch_actions = collect_destiny_updates_from_frames(std::slice::from_ref(frame));
+            if batch_actions
+                .iter()
+                .any(|(n, args)| n == "Stop" && args.first() == Some(&PyRep::Integer(target_ship_id)))
+            {
+                return Some(batch_actions);
+            }
+        }
+        None
+    };
+
+    let assert_exit_batch = |actions: &[(String, Vec<PyRep>)], target_ship_id: i64, label: &str| {
+        let pos_idx = actions
+            .iter()
+            .position(|(n, args)| n == "SetBallPosition" && args.first() == Some(&PyRep::Integer(target_ship_id)))
+            .unwrap_or_else(|| panic!("{label}: missing SetBallPosition before Stop: {actions:?}"));
+        let stop_idx = actions
+            .iter()
+            .position(|(n, args)| n == "Stop" && args.first() == Some(&PyRep::Integer(target_ship_id)))
+            .unwrap_or_else(|| panic!("{label}: missing Stop: {actions:?}"));
+        let vel_pos = actions
+            .iter()
+            .enumerate()
+            .skip(stop_idx + 1)
+            .find(|(_, (n, args))| n == "SetBallVelocity" && args.first() == Some(&PyRep::Integer(target_ship_id)))
+            .map(|(i, (_, args))| (i, args))
+            .unwrap_or_else(|| panic!("{label}: missing SetBallVelocity AFTER Stop: {actions:?}"));
+        let massive_idx = actions
+            .iter()
+            .position(|(n, args)| {
+                n == "SetBallMassive"
+                    && args.first() == Some(&PyRep::Integer(target_ship_id))
+                    && args.get(1) == Some(&PyRep::Integer(1))
+            })
+            .unwrap_or_else(|| panic!("{label}: missing SetBallMassive(1): {actions:?}"));
+
+        assert!(pos_idx < stop_idx, "{label}: SetBallPosition must precede Stop: {actions:?}");
+        assert!(
+            stop_idx < vel_pos.0 && vel_pos.0 < massive_idx,
+            "{label}: expected Stop < SetBallVelocity < SetBallMassive: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|(n, args)| {
+                n == "OnSpecialFX"
+                    && args.first() == Some(&PyRep::Integer(target_ship_id))
+                    && args.get(5).and_then(PyRep::as_str) == Some("effects.Warping")
+                    && matches!(args.get(7), Some(PyRep::Integer(0) | PyRep::Bool(false)))
+            }),
+            "{label}: ego NonDock warp exit must suppress OnSpecialFX(effects.Warping, 0): {actions:?}"
+        );
+
+        let f = |v: &PyRep| match v {
+            PyRep::Real(x) => *x,
+            PyRep::Integer(i) => *i as f64,
+            other => panic!("{label}: expected numeric PyRep, got {other:?}"),
+        };
+        let speed = DVec3::new(f(&vel_pos.1[1]), f(&vel_pos.1[2]), f(&vel_pos.1[3])).length();
+        assert!(
+            speed.is_finite() && speed <= max_subwarp_v + 1e-6,
+            "{label}: post-Stop SetBallVelocity speed {speed} exceeds max subwarp {max_subwarp_v}"
+        );
+    };
+
+    let mut h = wrap_wire_harness(&ctx, pilot.sess);
+    h.call_ok("beyonce", Some(beyonce), "UpdateStateRequest", &[], &kw)
+        .await;
+    let _ = h.drain_pending_frames();
+
+    // Case 1: Warp 15 AU with 4x 5s `timeControl.AdvanceClock` injections followed by 1 Hz exit.
+    let warp1 = h
+        .call_exchange(
+            "beyonce",
+            Some(beyonce),
+            "CmdWarpToStuff",
+            &[
+                PyRep::String("item".into()),
+                PyRep::Integer(belt_beacon_id),
+                PyRep::Real(0.0),
+            ],
+            &kw,
+        )
+        .await;
+    assert!(warp1.result.is_ok(), "CmdWarpToStuff #1: {:?}", warp1.result);
+
+    let mut exit_frames = Vec::new();
+    for _ in 0..4 {
+        let (_, snap) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+        if matches!(snap.mode, MovementMode::Stop) {
+            break;
+        }
+        let adv = h
+            .call_exchange("timeControl", None, "AdvanceClock", &[PyRep::Integer(5)], &kw)
+            .await;
+        assert!(adv.result.is_ok(), "AdvanceClock(5): {:?}", adv.result);
+        exit_frames.extend(adv.frames);
+        exit_frames.extend(h.drain_pending_frames());
+    }
+    for _ in 0..120 {
+        let (_, snap) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+        if matches!(snap.mode, MovementMode::Stop) {
+            break;
+        }
+        sys.step_manual(1.0).await.unwrap();
+        exit_frames.extend(h.drain_pending_frames());
+    }
+    let exit_batch1 = extract_exit_batch_actions(&exit_frames, ship_id)
+        .expect("15 AU Venture warp must deliver Stop DoDestinyUpdate batch");
+    assert_exit_batch(&exit_batch1, ship_id, "Case 1 (AdvanceClock + 1Hz warp exit)");
+
+    let (_, landed1) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+    assert!(matches!(landed1.mode, MovementMode::Stop));
+    assert!(
+        landed1.position.distance(belt_pos) < 5_000.0,
+        "ship must land on belt grid, dist={}",
+        landed1.position.distance(belt_pos)
+    );
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let upd1 = h
+        .call_exchange("beyonce", Some(beyonce), "UpdateStateRequest", &[], &kw)
+        .await;
+    assert!(
+        upd1.notifications.iter().any(|(ev, _)| ev == "OnWarpFinished"),
+        "UpdateStateRequest after landing must emit OnWarpFinished: {:?}",
+        upd1.notifications
+    );
+
+    // Case 2: Warp exit completed directly inside `timeControl.AdvanceClock` (`fast_forward_clock`).
+    let max_cap = sys.get_combat_state(ship_id).await.unwrap().unwrap().max_capacitor;
+    sys.set_capacitor(ship_id, max_cap).await.unwrap();
+    let _ = h.drain_pending_frames();
+    let warp2 = h
+        .call_exchange(
+            "beyonce",
+            Some(beyonce),
+            "CmdWarpToStuff",
+            &[
+                PyRep::String("item".into()),
+                PyRep::Integer(origin_beacon_id),
+                PyRep::Real(0.0),
+            ],
+            &kw,
+        )
+        .await;
+    assert!(warp2.result.is_ok(), "CmdWarpToStuff #2: {:?}", warp2.result);
+
+    let adv_finish = h
+        .call_exchange("timeControl", None, "AdvanceClock", &[PyRep::Integer(60)], &kw)
+        .await;
+    assert!(adv_finish.result.is_ok(), "AdvanceClock(60): {:?}", adv_finish.result);
+    let mut exit_frames2 = adv_finish.frames;
+    exit_frames2.extend(h.drain_pending_frames());
+
+    let exit_batch2 = extract_exit_batch_actions(&exit_frames2, ship_id)
+        .expect("AdvanceClock(60) finishing warp must deliver Stop DoDestinyUpdate batch");
+    assert_exit_batch(&exit_batch2, ship_id, "Case 2 (in-AdvanceClock warp exit)");
+
+    let (_, landed2) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+    assert!(matches!(landed2.mode, MovementMode::Stop));
+    assert!(
+        landed2.position.distance(origin) < 5_000.0,
+        "Case 2 ship must land near origin beacon, dist={}",
+        landed2.position.distance(origin)
     );
 }

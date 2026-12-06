@@ -937,14 +937,23 @@ fn warp_exit_coasts_with_ccp_subwarp_decay_and_emits_expected_stop_sequence() {
                 )
             })
             .expect("warping stop FX emitted on warp exit");
-        assert!(
-            !ev_stream
-                .iter()
-                .any(|e| matches!(e, DestinyEvent::SetBallVelocity { ball_id: 2, .. })),
-            "natural CCP warp exit must not emit SetBallVelocity([0,0,0])"
-        );
+        let vel_idx = ev_stream
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    DestinyEvent::SetBallVelocity {
+                        ball_id: 2,
+                        velocity,
+                    } if *velocity == landed_ball.velocity.to_array()
+                )
+            })
+            .expect(
+                "natural warp exit must emit SetBallVelocity matching clamped subwarp coast (#1789)",
+            );
         assert!(pos_idx < stop_idx);
-        assert!(stop_idx < massive_idx);
+        assert!(stop_idx < vel_idx);
+        assert!(vel_idx < massive_idx);
         assert!(massive_idx < sfx_idx);
     }
 

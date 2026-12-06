@@ -838,3 +838,194 @@ fn test_stop_warp_exit_coast_clears_invuln_and_ignores_subwarp_without_warp_invu
         "non-warp-exit sub-warp ship velocity must not be halted instantaneously"
     );
 }
+
+#[test]
+fn test_warp_exit_emits_set_ball_velocity_after_stop_preventing_client_overshoot() {
+    // Regression for #1789: CCP `_destiny.so` `DSTBALL_STOP` preserves `ball.velocity` across
+    // `DSTBALL_WARP -> DSTBALL_STOP`. When the server exits warp ahead of the client (e.g., via
+    // `AdvanceClock`), emitting `SetBallVelocity` right after `Stop` resets client coast speed
+    // to clamped sub-warp velocity so the ship lands on grid instead of coasting millions of km.
+    let mut park = Ballpark::new(30_000_144);
+    let mut venture = Ball {
+        id: SHIP_A,
+        type_id: 32_880,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 330.0,
+        inertia: 3.94,
+        mass: 1_200_000.0,
+        radius: 38.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let dest = DVec3::new(10.0 * eve_destiny::AU_METERS, 0.0, 0.0);
+    let asteroid = Ball {
+        id: 70_000_001,
+        type_id: 1230,
+        position: dest,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 1.0e9,
+        radius: 500.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Rigid,
+    };
+    assert!(park.add_ball(asteroid));
+    assert!(park.add_ball(venture.clone()));
+    park.set_mode(SHIP_A, MovementMode::new_warp(DVec3::ZERO, dest, 5.0))
+        .expect("start warp");
+    let _ = wire_for(&mut park, SHIP_A);
+
+    let mut exit_actions = None;
+    for _ in 0..300 {
+        park.step(1.0);
+        let actions = wire_for(&mut park, SHIP_A);
+        if names(&actions).iter().any(|n| n == "Stop") {
+            exit_actions = Some(actions);
+            break;
+        }
+    }
+    let actions = exit_actions.expect("Venture 10 AU warp must exit cleanly within 300s");
+    let action_names = names(&actions);
+    let pos_idx = action_names
+        .iter()
+        .position(|n| n == "SetBallPosition")
+        .expect("SetBallPosition on warp exit");
+    let stop_idx = action_names
+        .iter()
+        .position(|n| n == "Stop")
+        .expect("Stop on warp exit");
+    let vel_idx = action_names
+        .iter()
+        .position(|n| n == "SetBallVelocity")
+        .expect("SetBallVelocity on warp exit (#1789)");
+    let massive_idx = action_names
+        .iter()
+        .position(|n| n == "SetBallMassive")
+        .expect("SetBallMassive on warp exit");
+    let sfx_idx = action_names
+        .iter()
+        .position(|n| n == "OnSpecialFX")
+        .expect("OnSpecialFX on warp exit");
+    assert!(pos_idx < stop_idx, "SetBallPosition before Stop: {action_names:?}");
+    assert!(stop_idx < vel_idx, "SetBallVelocity must follow Stop: {action_names:?}");
+    assert!(vel_idx < massive_idx, "SetBallVelocity before SetBallMassive: {action_names:?}");
+    assert!(massive_idx < sfx_idx, "SetBallMassive before OnSpecialFX: {action_names:?}");
+
+    let wire_pos_args = args_of(&actions, "SetBallPosition")[0];
+    let wire_vel_args = args_of(&actions, "SetBallVelocity")[0];
+    let extract_vec3 = |args: &[PyRep]| -> DVec3 {
+        let f = |v: &PyRep| match v {
+            PyRep::Real(x) => *x,
+            PyRep::Integer(i) => *i as f64,
+            other => panic!("expected numeric PyRep, got {other:?}"),
+        };
+        DVec3::new(f(&args[1]), f(&args[2]), f(&args[3]))
+    };
+    let wire_pos = extract_vec3(wire_pos_args);
+    let wire_vel = extract_vec3(wire_vel_args);
+    assert!(
+        wire_vel.length() > 0.0 && wire_vel.length() <= venture.max_velocity + 1e-6,
+        "warp exit wire velocity must be clamped subwarp coast <= {}, got {}",
+        venture.max_velocity,
+        wire_vel.length()
+    );
+    assert!(
+        (wire_vel - park.balls[&SHIP_A].velocity).length() < 1e-6,
+        "wire SetBallVelocity must match server ball velocity"
+    );
+
+    // Replay the exact decoded wire updates onto a desynced client ball that is still mid-warp
+    // at 998,028,639.21 m/s and 5 AU behind the destination (#1789).
+    venture.position = DVec3::new(5.0 * eve_destiny::AU_METERS, 0.0, 0.0);
+    venture.velocity = DVec3::new(998_028_639.21, 0.0, 0.0);
+    venture.speed_fraction = 1.0;
+    venture.mode = MovementMode::new_warp(DVec3::ZERO, dest, 5.0);
+    for entry in &actions {
+        let PyRep::Tuple(pair) = entry else {
+            panic!("expected (stamp, action) tuple, got {entry:?}");
+        };
+        let PyRep::Tuple(action) = &pair[1] else {
+            panic!("expected (name, args) tuple, got {:?}", pair[1]);
+        };
+        let name = action[0].as_str().expect("action name");
+        let args = match &action[1] {
+            PyRep::Tuple(items) | PyRep::List(items) => items.as_slice(),
+            other => panic!("expected args tuple/list, got {other:?}"),
+        };
+        match name {
+            "SetBallPosition" => venture.position = extract_vec3(args),
+            "Stop" => {
+                // CCP `DSTBALL_STOP` transitions mode & zeroes speed_fraction WITHOUT clearing velocity.
+                venture.mode = MovementMode::Stop;
+                venture.speed_fraction = 0.0;
+            }
+            "SetBallVelocity" => venture.velocity = extract_vec3(args),
+            _ => {}
+        }
+    }
+    assert_eq!(venture.mode, MovementMode::Stop);
+    assert_eq!(venture.position, wire_pos);
+    assert!(
+        venture.velocity.length() <= venture.max_velocity + 1e-6,
+        "client speed after warp-exit batch must be sub-warp, got {}",
+        venture.velocity.length()
+    );
+
+    // Step one 64ms render frame + 120s full subwarp decay: client remains on grid at the belt.
+    let mut client_park = Ballpark::new(30_000_144);
+    client_park.add_ball(venture);
+    client_park.step(0.064);
+    let dist_after_frame = (client_park.balls[&SHIP_A].position - dest).length();
+    assert!(
+        dist_after_frame < 50.0,
+        "client must stay on grid after 1 frame instead of overshooting 64,219 km, dist={dist_after_frame}"
+    );
+    for _ in 0..120 {
+        client_park.step(1.0);
+    }
+    let final_dist = (client_park.balls[&SHIP_A].position - dest).length();
+    assert!(
+        client_park.balls[&SHIP_A].velocity.length() < 1e-3 && final_dist < 2_000.0,
+        "client must settle within subwarp coast range of asteroid belt, final_dist={final_dist}"
+    );
+
+    // Aligning warp intercepted by a warp bubble uses `warp_exit_stops` with zero velocity and
+    // must also emit `Stop` followed by `SetBallVelocity([0.0, 0.0, 0.0])`.
+    let mut bpark = Ballpark::new(30_000_144);
+    bpark.add_ball(Ball {
+        id: SHIP_A,
+        type_id: 32_880,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 330.0,
+        inertia: 3.94,
+        mass: 1_200_000.0,
+        radius: 38.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    bpark
+        .set_mode(SHIP_A, MovementMode::new_warp(DVec3::ZERO, dest, 5.0))
+        .expect("start align before bubble");
+    bpark.warp_bubble_mgr.add_bubble(eve_destiny::WarpBubble::new(
+        70_000_002,
+        DVec3::ZERO,
+        20_000.0,
+    ));
+    let _ = wire_for(&mut bpark, SHIP_A);
+    bpark.step(1.0);
+    let bubble_actions = wire_for(&mut bpark, SHIP_A);
+    let b_names = names(&bubble_actions);
+    let b_stop = b_names.iter().position(|n| n == "Stop").expect("bubble Stop");
+    let b_vel = b_names
+        .iter()
+        .position(|n| n == "SetBallVelocity")
+        .expect("bubble SetBallVelocity");
+    assert!(b_stop < b_vel, "bubble abort must emit SetBallVelocity after Stop: {b_names:?}");
+    assert_eq!(
+        extract_vec3(args_of(&bubble_actions, "SetBallVelocity")[0]),
+        DVec3::ZERO
+    );
+}
