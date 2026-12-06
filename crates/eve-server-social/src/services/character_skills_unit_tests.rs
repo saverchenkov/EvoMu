@@ -926,3 +926,105 @@ async fn test_skill_mgr2_get_skill_changes_for_isis_bound_and_unbound() {
         .expect("GetSkillChangesForISIS");
     assert_eq!(res, PyRep::List(Vec::new()));
 }
+
+#[test]
+fn apply_free_skill_points_queue_emits_on_server_skills_changed_for_caldari_hauler_3342() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let caldari_hauler = 3_342_u32;
+    let mut sess = SessionState::new(88_102);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.station_id = Some(60_003_760);
+    sess.solar_system_id = Some(30_000_142);
+    sess.ship_id = Some(100_000_001);
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.free_skill_points = 5_000.0;
+        let smap = snap.skills.entry(char_id).or_default();
+        smap.insert(
+            3_327, // Spaceship Command L4 (prereq of Caldari Hauler 3342)
+            TrainedSkillRecord {
+                type_id: 3_327,
+                level: 4,
+                skill_points: 45_255.0,
+            },
+        );
+        smap.insert(
+            caldari_hauler,
+            TrainedSkillRecord {
+                type_id: caldari_hauler,
+                level: 0,
+                skill_points: 0.0,
+            },
+        );
+    });
+
+    handle(
+        &ctx,
+        &mut sess,
+        "skillMgr2",
+        "SaveNewQueue",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(i64::from(caldari_hauler)),
+            PyRep::Integer(1),
+        ])])],
+        &kw,
+    )
+    .unwrap()
+    .expect("SaveNewQueue Caldari Hauler L1");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let total_sp = handle(
+        &ctx,
+        &mut sess,
+        "skillMgr2",
+        "ApplyFreeSkillPoints",
+        &[PyRep::Real(1_000.0)],
+        &kw,
+    )
+    .unwrap()
+    .expect("ApplyFreeSkillPoints 1-arg queue form")
+    .as_f64()
+    .expect("f64 total_sp");
+    assert!(total_sp >= 1_000.0);
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    let sc = notifs
+        .iter()
+        .find(|n| n.event == "OnServerSkillsChanged")
+        .expect("ApplyFreeSkillPoints 1-arg must emit OnServerSkillsChanged");
+    let PyRep::Dict(entries) = &sc.args[0] else {
+        panic!("expected Dict in OnServerSkillsChanged");
+    };
+    let info = &entries
+        .iter()
+        .find(|(k, _)| k == &PyRep::Integer(i64::from(caldari_hauler)))
+        .expect("3342 in OnServerSkillsChanged")
+        .1;
+    assert_eq!(info.dict_get("skillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(info.dict_get("trainedSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(info.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(info.dict_get("trainedSkillPoints"), Some(&PyRep::Real(1_000.0)));
+    assert_eq!(info.dict_get("skillRank"), Some(&PyRep::Real(4.0)));
+
+    let get_skills = handle(&ctx, &mut sess, "skillMgr2", "GetSkills", &[], &kw)
+        .unwrap()
+        .expect("GetSkills");
+    let PyRep::Dict(sk_dict) = get_skills else {
+        panic!("expected Dict from GetSkills");
+    };
+    let sk_3342 = &sk_dict
+        .iter()
+        .find(|(k, _)| k == &PyRep::Integer(i64::from(caldari_hauler)))
+        .expect("3342 in GetSkills")
+        .1;
+    assert_eq!(sk_3342.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(sk_3342.dict_get("trainedSkillPoints"), Some(&PyRep::Real(1_000.0)));
+}

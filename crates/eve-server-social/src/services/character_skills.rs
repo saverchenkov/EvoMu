@@ -4,7 +4,7 @@
 
 use crate::formulas::{skill_training_time_seconds_with_multiplier, sp_for_skill_level};
 use crate::router::ServerContext;
-use eve_db::{SkillHistoryEntry, SkillQueueEntry, TrainedSkillRecord};
+use eve_db::{SkillHistoryEntry, SkillQueueEntry};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{attr_ids, TypeId};
@@ -599,187 +599,14 @@ pub fn handle(
             }
 
             let requested_sp_opt = args.first().and_then(|a| a.as_f64());
-            if let Some(req_sp) = requested_sp_opt {
-                if !req_sp.is_finite() || req_sp <= 0.0 {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidSkillPointAmount".into(),
-                        message: "Requested free skill points to apply must be finite and positive"
-                            .into(),
-                        client_error: None,
-                    }));
-                }
-            }
-            let now_ft = ctx.now_blueos_filetime_ticks();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                let Some(ch_snap) = snap.characters.get(&char_id).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "CharacterNotFound".into(),
-                        message: format!("Character {char_id} not found"),
-                        client_error: None,
-                    });
-                };
-                let available_free_sp = ch_snap.free_skill_points;
-                if available_free_sp <= 0.0 {
-                    return Err(BridgeRpcError {
-                        code: "InsufficientFreeSP".into(),
-                        message: "No unallocated free skill points available to apply".into(),
-                        client_error: None,
-                    });
-                }
-
-                let mut remaining_budget = requested_sp_opt
-                    .map(|req| available_free_sp.min(req))
-                    .unwrap_or(available_free_sp);
-                if ch_snap.clone_grade <= 1 {
-                    let alpha_room = (5_000_000.0 - ch_snap.skill_points).max(0.0);
-                    if alpha_room <= 0.0 {
-                        return Err(BridgeRpcError {
-                            code: "AlphaCloneSpCapExceeded".into(),
-                            message: "Alpha clones cannot apply free skill points beyond 5,000,000 total SP".into(),
-                            client_error: None,
-                        });
-                    }
-                    remaining_budget = remaining_budget.min(alpha_room);
-                }
-                let train_mult = ctx.skill_training_multiplier();
-                let eff_attrs = if (train_mult - 1.0).abs() > 1e-9 {
-                    Some(effective_character_attributes(&ctx.sde, snap, char_id))
-                } else {
-                    None
-                };
-                let queue = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
-                let mut remaining_queue = Vec::new();
-                let mut history_to_append = Vec::new();
-                let skills_map = snap.skills.entry(char_id).or_default();
-                let mut total_applied = 0.0;
-
-                for mut q in queue {
-                    if !is_trainable_injected_skill(&ctx.sde, skills_map, q.type_id) {
-                        continue;
-                    }
-                    if ch_snap.clone_grade <= 1
-                        && q.target_level > alpha_skill_cap_for_character(&ctx.sde, ch_snap.race_id, q.type_id)
-                    {
-                        remaining_queue.push(q);
-                        continue;
-                    }
-                    let needed = (q.end_sp - q.start_sp).max(0.0);
-                    if remaining_budget >= needed && needed > 0.0 {
-                        remaining_budget -= needed;
-                        total_applied += needed;
-                        skills_map.insert(
-                            q.type_id,
-                            TrainedSkillRecord {
-                                type_id: q.type_id,
-                                level: q.target_level,
-                                skill_points: q.end_sp,
-                            },
-                        );
-                        history_to_append.push(SkillHistoryEntry {
-                            log_date_ft: now_ft,
-                            // 307 = SkillEventSkillPointsApplied (evemu_Crucible EVE_Skills.h:35)
-                            event_type_id: 307,
-                            skill_type_id: q.type_id,
-                            skill_level: q.target_level,
-                            absolute_points: q.end_sp,
-                        });
-                    } else if remaining_budget > 0.0 && needed > 0.0 {
-                        let applied = remaining_budget;
-                        remaining_budget = 0.0;
-                        total_applied += applied;
-                        q.start_sp += applied;
-                        q.duration_seconds = if let Some(attrs) = eff_attrs {
-                            skill_queue_entry_duration_with_attrs(
-                                ctx,
-                                q.type_id,
-                                q.start_sp,
-                                q.end_sp,
-                                ch_snap.clone_grade,
-                                attrs,
-                                q.duration_seconds,
-                            )
-                        } else {
-                            q.duration_seconds * (((q.end_sp - q.start_sp).max(0.0)) / needed)
-                        };
-                        let current_lvl = skills_map.get(&q.type_id).map(|s| s.level).unwrap_or(0);
-                        let rank = ctx
-                            .sde
-                            .types
-                            .get(&q.type_id)
-                            .and_then(|t| {
-                                t.default_attributes
-                                    .get(&attr_ids::SKILL_TIME_CONSTANT)
-                                    .copied()
-                            })
-                            .unwrap_or(1.0);
-                        let mut achieved_lvl = current_lvl;
-                        for lvl in (current_lvl + 1)..=q.target_level {
-                            if q.start_sp + 0.5 >= sp_for_skill_level(rank, lvl) {
-                                achieved_lvl = lvl;
-                            } else {
-                                break;
-                            }
-                        }
-                        skills_map.insert(
-                            q.type_id,
-                            TrainedSkillRecord {
-                                type_id: q.type_id,
-                                level: achieved_lvl,
-                                skill_points: q.start_sp,
-                            },
-                        );
-                        history_to_append.push(SkillHistoryEntry {
-                            log_date_ft: now_ft,
-                            // 307 = SkillEventSkillPointsApplied (evemu_Crucible EVE_Skills.h:35)
-                            event_type_id: 307,
-                            skill_type_id: q.type_id,
-                            skill_level: achieved_lvl,
-                            absolute_points: q.start_sp,
-                        });
-                        remaining_queue.push(q);
-                    } else {
-                        remaining_queue.push(q);
-                    }
-                }
-                if !snap.paused_skill_queues.contains(&char_id) {
-                    if let Some(head) = remaining_queue.first_mut() {
-                        head.started_at_unix.get_or_insert(ctx.now_unix());
-                    }
-                }
-                snap.set_skill_queue(char_id, remaining_queue);
-                let changed_skills = !history_to_append.is_empty();
-                if changed_skills {
-                    snap.skill_history
-                        .entry(char_id)
-                        .or_default()
-                        .extend(history_to_append);
-                }
-
-                if let Some(ch) = snap.characters.get_mut(&char_id) {
-                    ch.free_skill_points = (ch.free_skill_points - total_applied).max(0.0);
-                    ch.skill_points += total_applied;
-                    return Ok((ch.skill_points, ch.free_skill_points, changed_skills));
-                }
-                Ok((0.0, 0.0, changed_skills))
-            });
-            match res {
-                Ok((sp, rem_free, changed_skills)) => {
-                    if let Some(sid) = session.ship_id {
-                        ctx.invalidate_and_push_ship_fit(sid);
-                    }
-                    if changed_skills {
-                        ctx.push_brain_update(char_id);
-                    }
-                    ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnFreeSkillPointsChanged {
-                            new_free_skill_points: rem_free,
-                        },
-                    );
-                    Some(Ok(PyRep::Real(sp)))
-                }
-                Err(e) => Some(Err(e)),
-            }
+            Some(
+                character_skills_helpers::apply_free_skill_points_to_queue_impl(
+                    ctx,
+                    session,
+                    requested_sp_opt,
+                )
+                .map(|(total_sp, _)| PyRep::Real(total_sp)),
+            )
         }
 
         ("skillMgr2", "InjectSkillpoints") => Some(

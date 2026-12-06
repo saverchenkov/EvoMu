@@ -3950,3 +3950,376 @@ async fn test_v24_invbroker_fit_fitting_seven_arg_contract_and_guards() {
     assert!(notifs.iter().any(|n| n.event == "OnModuleFitted"));
     assert!(notifs.iter().any(|n| n.event == "OnModuleAttributeChanges"));
 }
+
+#[tokio::test]
+async fn test_tayra_boarding_hauler_skill_prereqs_and_get_skills() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    common::pin_clock(&ctx);
+    let kw = HashMap::new();
+
+    const CHAR_ID: i64 = 90_000_001;
+    const STATION_ID: i64 = 60_003_760;
+    const TAYRA_TYPE_ID: u32 = 649;
+    const GALLENTE_HAULER: u32 = 3_340;
+    const MINMATAR_HAULER: u32 = 3_341;
+    const CALDARI_HAULER: u32 = 3_342;
+    const AMARR_HAULER: u32 = 3_343;
+    const SPACESHIP_CMD: u32 = 3_327;
+
+    // 1. Verify SDE skill IDs and T1 empire hauler prerequisites (fixes #1758, #1759 diagnosis):
+    //    3340 = Gallente Hauler, 3341 = Minmatar Hauler, 3342 = Caldari Hauler, 3343 = Amarr Hauler.
+    assert_eq!(ctx.sde.types[&GALLENTE_HAULER].name, "Gallente Hauler");
+    assert_eq!(ctx.sde.types[&MINMATAR_HAULER].name, "Minmatar Hauler");
+    assert_eq!(ctx.sde.types[&CALDARI_HAULER].name, "Caldari Hauler");
+    assert_eq!(ctx.sde.types[&AMARR_HAULER].name, "Amarr Hauler");
+    assert_eq!(
+        ctx.sde.types[&CALDARI_HAULER]
+            .default_attributes
+            .get(&attr_ids::REQUIRED_SKILL_1)
+            .map(|v| v.round() as u32),
+        Some(SPACESHIP_CMD)
+    );
+    assert_eq!(
+        ctx.sde.types[&CALDARI_HAULER]
+            .default_attributes
+            .get(&attr_ids::REQUIRED_SKILL_1_LEVEL)
+            .map(|v| v.round() as u32),
+        Some(3)
+    );
+    assert_eq!(
+        ctx.sde.types[&CALDARI_HAULER]
+            .default_attributes
+            .get(&attr_ids::SKILL_TIME_CONSTANT)
+            .copied(),
+        Some(4.0)
+    );
+
+    for (ship_tid, expected_skill) in [
+        (648_u32, CALDARI_HAULER), // Badger
+        (TAYRA_TYPE_ID, CALDARI_HAULER), // Tayra
+        (650, GALLENTE_HAULER),    // Nereus
+        (654, GALLENTE_HAULER),    // Kryos
+        (655, GALLENTE_HAULER),    // Epithal
+        (656, GALLENTE_HAULER),    // Miasmos
+        (657, GALLENTE_HAULER),    // Iteron Mark V
+        (651, MINMATAR_HAULER),    // Hoarder
+        (652, MINMATAR_HAULER),    // Mammoth
+        (653, MINMATAR_HAULER),    // Wreathe
+        (1944, AMARR_HAULER),      // Bestower
+        (19744, AMARR_HAULER),     // Sigil
+    ] {
+        let t = ctx.sde.types.get(&ship_tid).expect("hauler ship in SDE");
+        assert_eq!(
+            t.default_attributes
+                .get(&attr_ids::REQUIRED_SKILL_1)
+                .map(|v| v.round() as u32),
+            Some(expected_skill),
+            "hauler {ship_tid} ({}) must require skill {expected_skill}",
+            t.name
+        );
+        assert_eq!(
+            t.default_attributes
+                .get(&attr_ids::REQUIRED_SKILL_1_LEVEL)
+                .map(|v| v.round() as u32),
+            Some(1)
+        );
+    }
+
+    let mut sess = SessionState::new(7199);
+    common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            &[PyRep::Integer(CHAR_ID)],
+            &kw,
+        )
+        .await;
+
+    let tayra_item_id = 995_649_i64;
+    seed_item(
+        &ctx,
+        tayra_item_id,
+        TAYRA_TYPE_ID,
+        CHAR_ID,
+        STATION_ID,
+        InventoryFlag::Hangar,
+        1,
+        true,
+    );
+
+    // Clear Caldari Hauler (3342) and seed Gallente Hauler (3340) L1 + Spaceship Command (3327) L4,
+    // reproducing the #1758/#1759 character skill state.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&CHAR_ID).expect("demo pilot");
+        ch.free_skill_points = 50_000.0;
+        let smap = snap.skills.entry(CHAR_ID).or_default();
+        smap.remove(&CALDARI_HAULER);
+        smap.insert(
+            SPACESHIP_CMD,
+            eve_db::TrainedSkillRecord {
+                type_id: SPACESHIP_CMD,
+                level: 4,
+                skill_points: 45_255.0,
+            },
+        );
+        smap.insert(
+            GALLENTE_HAULER,
+            eve_db::TrainedSkillRecord {
+                type_id: GALLENTE_HAULER,
+                level: 1,
+                skill_points: 1_000.0,
+            },
+        );
+    });
+
+    // 2. dogmaIM.GetRequiredSkillLevels(649) must report 3342 -> 1 (not 3340).
+    let req_rep = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "dogmaIM",
+            None,
+            "GetRequiredSkillLevels",
+            &[PyRep::Integer(i64::from(TAYRA_TYPE_ID))],
+            &kw,
+        )
+        .await;
+    assert_eq!(req_rep.dict_get("typeName"), Some(&PyRep::String("Tayra".into())));
+    let PyRep::Dict(req_dict) = req_rep
+        .dict_get("requiredSkills")
+        .expect("requiredSkills dict")
+    else {
+        panic!("expected requiredSkills Dict");
+    };
+    assert_eq!(
+        req_dict
+            .iter()
+            .find(|(k, _)| k == &PyRep::Integer(i64::from(CALDARI_HAULER)))
+            .map(|(_, v)| v),
+        Some(&PyRep::Integer(1))
+    );
+    assert!(
+        !req_dict
+            .iter()
+            .any(|(k, _)| k == &PyRep::Integer(i64::from(GALLENTE_HAULER))),
+        "Tayra must not list Gallente Hauler (3340)"
+    );
+
+    // 3. skillMgr2.GetSkills reports 3340 L1 and omits 3342; ship.Board(tayra) rejects with ShipHasSkillPrerequisites.
+    let initial_skills = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("skillMgr2", None, "GetSkills", &[], &kw)
+        .await;
+    let PyRep::Dict(sk_entries) = initial_skills else {
+        panic!("expected Dict from skillMgr2.GetSkills");
+    };
+    assert!(sk_entries
+        .iter()
+        .any(|(k, v)| k == &PyRep::Integer(i64::from(GALLENTE_HAULER))
+            && v.dict_get("trainedSkillLevel") == Some(&PyRep::Integer(1))));
+    assert!(
+        !sk_entries
+            .iter()
+            .any(|(k, _)| k == &PyRep::Integer(i64::from(CALDARI_HAULER))),
+        "Caldari Hauler (3342) must be absent when uninjected"
+    );
+
+    ctx.advance_secs(15);
+    let prev_ship = sess.ship_id;
+    let board_err = common::borrow_wire_harness(&ctx, &mut sess)
+        .call(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(tayra_item_id), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await
+        .expect_err("boarding Tayra with only Gallente Hauler (3340) L1 must fail");
+    assert_eq!(board_err.code, "ShipHasSkillPrerequisites");
+    assert!(!board_err.used_unmapped_custom_info_fallback);
+    assert_eq!(sess.ship_id, prev_ship);
+
+    // 4. Seed Caldari Hauler (3342) on Jita NPC market, purchase/inject via PurchaseSkills,
+    //    queue L1 via SaveNewQueue, and finish via 1-arg ApplyFreeSkillPoints -> emits OnServerSkillsChanged
+    //    and allows boarding Tayra (649) cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.market_orders.insert(
+            799_649,
+            eve_db::MarketOrderRecord {
+                order_id: 799_649,
+                owner_id: 1_000_035,
+                station_id: STATION_ID,
+                region_id: 10_000_002,
+                type_id: CALDARI_HAULER,
+                is_bid: false,
+                price: eve_db::IskCents::from_isk(50_000),
+                vol_entered: 100,
+                vol_remaining: 100,
+                min_volume: 1,
+                is_npc: true,
+                escrow: eve_db::IskCents(0),
+            },
+        );
+    });
+    let purchased = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "skillMgr2",
+            None,
+            "PurchaseSkills",
+            &[PyRep::List(vec![PyRep::Integer(i64::from(CALDARI_HAULER))])],
+            &kw,
+        )
+        .await;
+    assert_eq!(purchased, PyRep::List(vec![PyRep::Integer(i64::from(CALDARI_HAULER))]));
+
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "skillMgr2",
+            None,
+            "SaveNewQueue",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(i64::from(CALDARI_HAULER)),
+                PyRep::Integer(1),
+            ])])],
+            &kw,
+        )
+        .await;
+
+    let apply_out = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_exchange(
+            "skillMgr2",
+            None,
+            "ApplyFreeSkillPoints",
+            &[PyRep::Integer(1_000)],
+            &kw,
+        )
+        .await;
+    apply_out
+        .result
+        .expect("ApplyFreeSkillPoints(1000) for Caldari Hauler I");
+
+    let sc_args = apply_out
+        .notifications
+        .iter()
+        .find(|(ev, _)| ev == "OnServerSkillsChanged")
+        .map(|(_, args)| args)
+        .expect("OnServerSkillsChanged emitted when ApplyFreeSkillPoints completes 3342 L1");
+    let PyRep::Dict(sc_dict) = &sc_args[0] else {
+        panic!("expected Dict in OnServerSkillsChanged");
+    };
+    let sc_3342 = &sc_dict
+        .iter()
+        .find(|(k, _)| k == &PyRep::Integer(i64::from(CALDARI_HAULER)))
+        .expect("3342 in OnServerSkillsChanged")
+        .1;
+    assert_eq!(sc_3342.dict_get("skillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(sc_3342.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(sc_3342.dict_get("trainedSkillPoints"), Some(&PyRep::Real(1_000.0)));
+    assert_eq!(sc_3342.dict_get("skillRank"), Some(&PyRep::Real(4.0)));
+
+    let updated_skills = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("skillMgr2", None, "GetSkills", &[], &kw)
+        .await;
+    let PyRep::Dict(updated_entries) = updated_skills else {
+        panic!("expected Dict from GetSkills");
+    };
+    let sk_3342 = &updated_entries
+        .iter()
+        .find(|(k, _)| k == &PyRep::Integer(i64::from(CALDARI_HAULER)))
+        .expect("3342 present in GetSkills")
+        .1;
+    assert_eq!(sk_3342.dict_get("trainedSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(sk_3342.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(1)));
+
+    // 5. Board Tayra (649) while docked -> succeeds, updates session.ship_id, emits OnSessionChanged.
+    let board_out = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_exchange(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(tayra_item_id), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await;
+    let board_ok = board_out
+        .result
+        .expect("ship.Board(tayra) succeeds once Caldari Hauler 3342 L1 is trained");
+    assert!(matches!(&board_ok, PyRep::Tuple(parts) if parts.len() == 4));
+    assert_eq!(sess.ship_id, Some(tayra_item_id));
+    assert!(
+        !board_out.session_change_packets.is_empty()
+            || board_out.notifications.iter().any(|(ev, _)| ev == "OnSessionChanged"),
+        "expected OnSessionChanged on Tayra ship.Board"
+    );
+
+    // 6. Alpha clone (clone_grade = 1) with Caldari Hauler 3342 L1 also passes Alpha cap (cap = 1)
+    //    and can re-board Tayra after switching to starter Rifter and back.
+    ctx.advance_secs(15);
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(100_000_001), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&CHAR_ID) {
+            ch.clone_grade = 1; // Alpha clone
+        }
+    });
+    ctx.advance_secs(15);
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(tayra_item_id), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await;
+    assert_eq!(sess.ship_id, Some(tayra_item_id));
+
+    // 7. Alpha clone without trained Caldari Hauler (3342) but with an active Expert System
+    //    granting 3342 L1 can board Tayra (649).
+    ctx.advance_secs(15);
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(100_000_001), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await;
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(skills) = snap.skills.get_mut(&CHAR_ID) {
+            skills.remove(&CALDARI_HAULER);
+        }
+        snap.node_graph_state.expert_systems.insert(
+            CHAR_ID,
+            std::collections::BTreeMap::from([(
+                57_203,
+                eve_db::ExpertSystemRecord {
+                    type_id: 57_203,
+                    inserted_at_ft: now_ft - 10_000,
+                    expires_at_ft: now_ft + 864_000_000_000,
+                    skills_granted: std::collections::BTreeMap::from([(CALDARI_HAULER as i32, 1)]),
+                },
+            )]),
+        );
+    });
+    ctx.advance_secs(15);
+    common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok(
+            "ship",
+            None,
+            "Board",
+            &[PyRep::Integer(tayra_item_id), PyRep::Integer(STATION_ID)],
+            &kw,
+        )
+        .await;
+    assert_eq!(sess.ship_id, Some(tayra_item_id));
+}

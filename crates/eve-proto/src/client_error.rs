@@ -593,6 +593,7 @@ pub enum UserErrorKey {
     CanOnlyDoInStation,
     ShipCloaked,
     ShipInWarp,
+    ShipHasSkillPrerequisites,
     ShipNotBoardable,
     NoActiveBeacon,
     WarpTooShort,
@@ -777,7 +778,7 @@ pub enum UserErrorKey {
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 225 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 227 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -836,6 +837,7 @@ impl UserErrorKey {
         Self::CanOnlyDoInStation,
         Self::ShipCloaked,
         Self::ShipInWarp,
+        Self::ShipHasSkillPrerequisites,
         Self::ShipNotBoardable,
         Self::NoActiveBeacon,
         Self::WarpTooShort,
@@ -1069,6 +1071,7 @@ impl UserErrorKey {
             Self::CanOnlyDoInStation => "CanOnlyDoInStation",
             Self::ShipCloaked => "ShipCloaked",
             Self::ShipInWarp => "ShipInWarp",
+            Self::ShipHasSkillPrerequisites => "ShipHasSkillPrerequisites",
             Self::ShipNotBoardable => "ShipNotBoardable",
             Self::NoActiveBeacon => "NoActiveBeacon",
             Self::WarpTooShort => "WarpTooShort",
@@ -1359,6 +1362,7 @@ impl UserErrorKey {
             Self::CanOnlyDoInStation => None,
             Self::ShipCloaked => Some(1550),
             Self::ShipInWarp => Some(1565),
+            Self::ShipHasSkillPrerequisites => Some(1563),
             Self::ShipNotBoardable => Some(1571),
             Self::NoActiveBeacon => Some(2211),
             Self::WarpTooShort => Some(3435),
@@ -1581,6 +1585,7 @@ impl UserErrorKey {
             | Self::NotEnoughMoney
             | Self::RepackageBeforeSelling
             | Self::ShipCannotUseStargate
+            | Self::ShipHasSkillPrerequisites
             | Self::DunBlacklistCannotWarp
             | Self::CanOnlyDoInStations
             | Self::NoActiveBeacon
@@ -1996,6 +2001,11 @@ impl UserErrorKey {
             Self::TargetNotWithinRangeGeneric => vec![
                 ("targetName".into(), PyRep::ascii_bytes("Target")),
                 ("desiredRange".into(), PyRep::Real(0.0)),
+            ],
+            Self::ShipHasSkillPrerequisites => vec![
+                ("item".into(), PyRep::Integer(606)),
+                ("skillCount".into(), PyRep::Integer(1)),
+                ("requiredSkills".into(), PyRep::ascii_bytes("")),
             ],
             _ => Vec::new(),
         }
