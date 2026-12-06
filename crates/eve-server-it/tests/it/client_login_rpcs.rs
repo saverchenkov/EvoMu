@@ -39,7 +39,7 @@ fn error_response_body_wraps_a_pickled_runtime_error() {
 
 #[tokio::test]
 async fn login_path_rpcs_answer_before_character_selection() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_101);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     assert!(sess.character_id.is_none(), "these calls happen before SelectCharacterID");
@@ -139,7 +139,7 @@ async fn login_path_rpcs_answer_before_character_selection() {
 
 #[tokio::test]
 async fn character_selection_data_lists_the_accounts_characters() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_102);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let user_id = sess.user_id.expect("logged in");
@@ -187,7 +187,7 @@ fn keyval_and_rowsets_use_v24_module_paths() {
 
 #[tokio::test]
 async fn alert_rpcs_enforce_auth_bounds_and_saturating_counts() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // Unauthenticated callers must be rejected on all three alert endpoints (T6H-P1-1).
@@ -230,7 +230,7 @@ async fn alert_rpcs_enforce_auth_bounds_and_saturating_counts() {
 
 #[tokio::test]
 async fn character_selection_screen_and_entry_rpcs_work_end_to_end() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_105);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let user_id = sess.user_id.expect("logged in");
@@ -372,7 +372,7 @@ async fn character_selection_screen_and_entry_rpcs_work_end_to_end() {
 
 #[tokio::test]
 async fn provision_starter_characters_creates_character_for_configured_account() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.provision_player_account("starter_acct", "starter_pw");
     let mut cfg = eve_server::config::ServerConfig::default();
     cfg.player_accounts = vec![eve_server::config::PlayerAccountConfig {
@@ -402,8 +402,8 @@ async fn provision_starter_characters_creates_character_for_configured_account()
 
 #[tokio::test]
 async fn test_p1_track_c_regressions_issues_23_27_31_45() {
-    let ctx1 = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
-    let ctx2 = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx1 = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Issue #27: MAX_MACHO_FRAME_LEN matches MAX_FRAME_SIZE (4 MiB)
@@ -568,7 +568,7 @@ async fn select_character_rejects_online_and_foreign_character() {
         "feat:character.select-character",
         "feat:character.character-lock",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Two sessions authenticate as "demo": sess_a completes SelectCharacterID(90_000_001) first.

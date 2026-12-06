@@ -46,7 +46,7 @@ fn make_admin_grant_char_and_title(char_id: u32, title_id: u32) -> Vec<u8> {
 #[tokio::test]
 async fn test_feat_account_queue_pop_cap_and_character_locks() {
     // parity: feat:account.queue-population-cap, feat:character.character-lock, feat:character.bloodline-change, feat:character.portrait-upload
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut sess = SessionState::new(10_001);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -280,7 +280,7 @@ async fn test_feat_account_queue_pop_cap_and_character_locks() {
 #[tokio::test]
 async fn test_feat_character_paperdoll_titles_emergency_warp_and_energy() {
     // parity: feat:character.paperdoll-recustomize, feat:character.character-titles-cosmetic, feat:character.emergency-warp-logoff, feat:character.energy-state
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut sess = SessionState::new(10_002);
     sess.role = 0; // non-GM session
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

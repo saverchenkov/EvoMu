@@ -95,7 +95,7 @@ async fn test_corp_creation_info_branding_and_members() {
     // parity: rpc:corpRegistry.GetMembersByIds
     // parity: rpc:corpRegistry.GetMemberIDsByQuery
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 60_001, "demo", "demo-secret", PILOT_1).await;
 
     // 1. AddCorporation (V24 13-arg signature with description, url, taxRate, logo shapes/colors, applicationsEnabled)

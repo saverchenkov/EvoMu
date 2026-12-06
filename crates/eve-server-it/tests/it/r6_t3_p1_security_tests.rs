@@ -1,5 +1,5 @@
 use eve_server::router::ServerContext;
-use eve_server::services::lp_store_catalog::LPOffer;
+use eve_server_economy::services::lp_store_catalog::LPOffer;
 use eve_db::corp_roles::{
     ROLE_ACCOUNTANT, ROLE_ACCOUNT_CAN_TAKE, ROLE_BRAND_MANAGER, ROLE_DELIVERIES_HANGAR_TAKE,
     ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE,
@@ -48,7 +48,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn new_ctx(now_unix: u64) -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }
@@ -140,7 +140,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
             flag: InventoryFlag::CorpSAG7, quantity: 500, singleton: false, ..Default::default()
         });
 
-        eve_server::services::lp_store::save_corp_lp_balances(snap, corp, &HashMap::from([(npc_corp, 50_000)]));
+        eve_server_economy::services::lp_store::save_corp_lp_balances(snap, corp, &HashMap::from([(npc_corp, 50_000)]));
         let offers = vec![LPOffer {
             offer_id,
             corp_id: npc_corp,
@@ -166,7 +166,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
         (8004, dir_no_wallet, ROLE_ACCOUNT_CAN_TAKE[0] | ROLE_HANGAR_CAN_TAKE[0]),
     ] {
         let mut s = sess(uid, cid, corp, roles, Some(st), None);
-        let err = eve_server::services::lp_store::handle(&ctx, &mut s, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
+        let err = eve_server_economy::services::lp_store::handle(&ctx, &mut s, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, "InsufficientCorporationRole");
@@ -177,7 +177,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
 
     // CEO succeeds and consumes trade-in from CorpSAG7 + corp ISK wallet
     let mut s_ceo = sess(8000, ceo, corp, u64::MAX, Some(st), None);
-    let ok = eve_server::services::lp_store::handle(&ctx, &mut s_ceo, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
+    let ok = eve_server_economy::services::lp_store::handle(&ctx, &mut s_ceo, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
         .unwrap()
         .unwrap();
     assert!(ok.dict_get("deliveredItemID").is_some());

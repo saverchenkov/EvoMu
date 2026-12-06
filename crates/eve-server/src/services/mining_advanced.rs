@@ -28,7 +28,7 @@ use glam::DVec3;
 use std::collections::HashMap;
 
 /// Resolves the nearest SDE moon celestial (`group_id == 8`) in `solar_system_id` to `pos`.
-pub(crate) fn resolve_structure_moon_id(sde: &eve_sde::SdeRegistry, solar_system_id: u32, pos: [f64; 3]) -> Option<i64> {
+pub fn resolve_structure_moon_id(sde: &eve_sde::SdeRegistry, solar_system_id: u32, pos: [f64; 3]) -> Option<i64> {
     sde.celestials_in_system(solar_system_id).into_iter().filter(|c| c.group_id == 8).min_by(|a, b| {
         let da = (a.position.x - pos[0]).powi(2) + (a.position.y - pos[1]).powi(2) + (a.position.z - pos[2]).powi(2);
         let db = (b.position.x - pos[0]).powi(2) + (b.position.y - pos[1]).powi(2) + (b.position.z - pos[2]).powi(2);

@@ -73,7 +73,7 @@ fn paused_ctx() -> ServerContext {
         eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"),
     );
     let repo = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     pin_clock(&ctx);
     ctx

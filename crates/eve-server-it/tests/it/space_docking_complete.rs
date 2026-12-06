@@ -34,7 +34,7 @@ async fn test_module_cycles_stop_on_leave_space() {
     // parity: feat:lifecycle.module-cycles-stop-on-leave-space
     eve_testkit::attest(&["feat:lifecycle.module-cycles-stop-on-leave-space"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let ship_id = 100_000_001i64;
@@ -143,7 +143,7 @@ async fn test_session_change_timer_triggers_and_coverage() {
         "feat:lifecycle.session-change-timer-coverage",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let sys_id = 30_000_142u32;
@@ -697,7 +697,7 @@ async fn dock_undock_restores_only_shield_and_cap() {
     // parity: feat:navigation.dock-station, feat:navigation.undock
     eve_testkit::attest(&["feat:navigation.dock-station", "feat:navigation.undock"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let ship_id = 100_000_250i64;

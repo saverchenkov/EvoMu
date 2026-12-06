@@ -87,7 +87,7 @@ async fn test_c2_dogma_shield_recharge_curve_and_damage_state() {
     // 2. Real Undock initializes CombatState from dogma attributes, applies 4-layer damage, steps recharge, and persists across restart
     let db_path = temp_sqlite_path("c2_combat_persist");
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| *snap = demo);
     crate::common::pin_clock(&ctx);
@@ -125,7 +125,7 @@ async fn test_c2_dogma_shield_recharge_curve_and_damage_state() {
 
     eve_server::sp6_lifecycle::persist_ship_combat_hp_in_db(&ctx.db, ship_id, &cs_after);
     drop(ctx);
-    let ctx2 = ServerContext::with_repository(Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"))).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"))).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let reloaded_cs = ctx2.build_ship_combat_state(90_000_001, ship_id, 587);
     assert!((reloaded_cs.shield_hp - cs_after.shield_hp).abs() < 1e-4 && (reloaded_cs.armor_hp - cs_after.armor_hp).abs() < 1e-4);
     let _ = std::fs::remove_file(&db_path);
@@ -138,7 +138,7 @@ async fn test_d6_single_source_of_truth_cross_surface_and_restart() {
 
     {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         ctx.db.with_mut_snapshot(|snap| *snap = demo);
         crate::common::pin_clock(&ctx);
@@ -162,7 +162,7 @@ async fn test_d6_single_source_of_truth_cross_surface_and_restart() {
     }
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut sess2 = SessionState::new(7103);
     let _ = rpc(&ctx2, &mut sess2, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(90_000_001)]).await.expect("SelectCharacterID after restart");
 
@@ -185,7 +185,7 @@ async fn test_d6_single_source_of_truth_cross_surface_and_restart() {
 #[tokio::test]
 async fn test_dg4_module_cycles_stop_on_leave_space_and_dock() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(7104);
     let _ = rpc(&ctx, &mut sess, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(90_000_001)])
@@ -276,7 +276,7 @@ async fn test_e3_corp_contract_wallet_roles_and_issuer_departure() {
     // parity: feat:lifecycle.corp-contract-wallet, plan:E-3
     eve_testkit::attest(&["feat:lifecycle.corp-contract-wallet", "plan:E-3"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (corp_id, item_id) = (98_000_501_i64, 880_002_001_i64);
     ctx.db.with_mut_snapshot(|snap| {
@@ -453,7 +453,7 @@ async fn test_e3_corp_contract_wallet_roles_and_issuer_departure() {
 #[tokio::test]
 async fn test_s7_secure_container_anchor_no_bubble_and_30d_despawn() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(7107);
     let _ = rpc(&ctx, &mut sess, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(90_000_001)])
@@ -523,7 +523,7 @@ async fn test_s7_secure_container_anchor_no_bubble_and_30d_despawn() {
 #[tokio::test]
 async fn test_so7_chat_and_mail_item_fitting_hyperlinks_roundtrip() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(7108);
     let _ = rpc(&ctx, &mut s1, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(90_000_001)]).await.expect("SelectCharacterID s1");
@@ -573,7 +573,7 @@ async fn test_t8_atomic_rollback_all_stores_on_rpc_and_wal_failure() {
 
     let db_path = temp_sqlite_path("t8_atomic");
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| *snap = demo);
     crate::common::pin_clock(&ctx);
@@ -642,7 +642,7 @@ async fn test_t9_no_transient_active_cycle_attrs_persisted_on_restart() {
 
     {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-        let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         ctx.db.with_mut_snapshot(|snap| {
             *snap = demo;
@@ -666,7 +666,7 @@ async fn test_t9_no_transient_active_cycle_attrs_persisted_on_restart() {
     }
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.db.with_snapshot(|snap| {
         assert!(snap.module_active_states.is_empty());
         let ship = snap.items.get(&ship_id).expect("active ship item");

@@ -120,7 +120,7 @@ async fn test_quasar_user_entitlement_and_subscription_live() {
         "quasar:eveProto/generated/eve_public/entitlement/user/api_pb2.pyj", "quasar:eveProto/generated/eve_public/entitlement/user/entitlement_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
 
     let mut gm = common::gm_pilot_in_space(&ctx, 97_101, 97_100_001, 587, JITA_SYS).await;
@@ -232,7 +232,7 @@ async fn test_quasar_character_ship_logo_entitlements_live() {
         assert!(reg.get_file_by_pyj(pyj).is_some(), "missing descriptor {pyj}");
     }
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
 
     let mut gm = common::gm_pilot_in_space(&ctx, 97_111, 97_100_011, 587, JITA_SYS).await;
@@ -367,7 +367,7 @@ async fn test_structures_fulcrum_alignment_services_live() {
     // parity: feat:structures.fulcrum-alignment-services
     eve_testkit::attest(&["feat:structures.fulcrum-alignment-services"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
 
     let mut pilot = common::gm_pilot_in_space(&ctx, 97_201, 97_200_001, 587, ZARZAKH_SYS).await;

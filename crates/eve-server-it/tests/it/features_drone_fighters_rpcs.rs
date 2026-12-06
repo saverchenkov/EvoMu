@@ -16,11 +16,11 @@ use eve_db::{
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::{
+use eve_server_economy::services::industry_pi::{
     load_job_cost_meta, save_orbital_settings, OrbitalCustomsSettings,
 };
 use eve_server::services::station_structure::structure_lifecycle::sync_all_structures;
-use eve_server::services::wallet_serverops::create_bill;
+use eve_server_economy::services::wallet_serverops::create_bill;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,14 +43,14 @@ fn open_fresh_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
     repo.with_mut_snapshot(|s| *s = demo);
-    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
 
 fn open_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
@@ -644,7 +644,7 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::wallet_serverops::run_daily_downtime_and_jobs;
+use eve_server_economy::services::wallet_serverops::run_daily_downtime_and_jobs;
 use glam::DVec3;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -669,14 +669,14 @@ fn open_fresh_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
     repo.with_mut_snapshot(|s| *s = demo);
-    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
 
 fn open_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }

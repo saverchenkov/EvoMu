@@ -58,7 +58,7 @@ async fn test_bounty_proxy_leaderboards() {
     // parity: rpc:bountyProxy.GetTopPilotBountyHunters
     // parity: rpc:bountyProxy.GetTopCorporationBountyHunters
     // parity: rpc:bountyProxy.GetTopAllianceBountyHunters
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let empty_kw = HashMap::new();

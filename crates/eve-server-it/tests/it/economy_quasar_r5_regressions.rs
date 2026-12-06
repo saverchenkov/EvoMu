@@ -74,7 +74,7 @@ fn make_quasar_sess(session_id: u64, user_id: Option<u64>, char_id: Option<i64>,
 
 #[tokio::test]
 async fn test_r5_238_243_244_245_contracts_fingerprint_deposit_corp_accept_and_tradein_guards() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let now = ctx.now_unix();
     let mut s_issuer = SessionState::new(23801);
     login_pilot(&ctx, &mut s_issuer, "demo", "demo-secret").await;
@@ -238,7 +238,7 @@ async fn test_r5_238_243_244_245_contracts_fingerprint_deposit_corp_accept_and_t
 
 #[tokio::test]
 async fn test_r5_239_240_246_247_quasar_transfer_steam_omega_gift_and_entitlement_guards() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let now = ctx.now_unix();
     let char_id = 90_000_001_i64;
     let sess_u1 = make_quasar_sess(23901, Some(1), Some(char_id), 0);
@@ -454,7 +454,7 @@ async fn test_r5_239_240_246_247_quasar_transfer_steam_omega_gift_and_entitlemen
 
 #[tokio::test]
 async fn test_r5_241_242_248_249_250_corp_wallet_sync_lp_tax_goal_rewards_industry_and_esi() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let char_id = 90_000_001_i64;
@@ -533,12 +533,12 @@ async fn test_r5_241_242_248_249_250_corp_wallet_sync_lp_tax_goal_rewards_indust
     });
     let corp_before_m1 = ctx.db.with_snapshot(|s| s.corporations.get(&corp_id).unwrap().division_balance(1).0);
     ctx.db.with_mut_snapshot(|snap| {
-        eve_server::services::lp_store::record_lp_reward_log(snap, char_id, 1_000_125, 100, "Mission completion".to_string(), now);
+        eve_server_economy::services::lp_store::record_lp_reward_log(snap, char_id, 1_000_125, 100, "Mission completion".to_string(), now);
     });
     let corp_after_m1 = ctx.db.with_snapshot(|s| s.corporations.get(&corp_id).unwrap().division_balance(1).0);
     assert_eq!(corp_after_m1 - corp_before_m1, IskCents::from_isk(20_000).0);
     ctx.db.with_mut_snapshot(|snap| {
-        eve_server::services::lp_store::record_lp_reward_log(snap, char_id, 1_000_125, 100, "Mission completion".to_string(), now + 5);
+        eve_server_economy::services::lp_store::record_lp_reward_log(snap, char_id, 1_000_125, 100, "Mission completion".to_string(), now + 5);
     });
     let corp_after_m2 = ctx.db.with_snapshot(|s| s.corporations.get(&corp_id).unwrap().division_balance(1).0);
     assert_eq!(corp_after_m2, corp_after_m1);

@@ -90,7 +90,7 @@ fn get_i64(rep: &PyRep, key: &str) -> Option<i64> {
 #[tokio::test]
 async fn test_planetary_interaction_expedited_transfer() {
     // parity: feat:pi.expedited-transfer, rpc:planetMgr.UserTransferCommodities
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -262,7 +262,7 @@ async fn test_planetary_interaction_expedited_transfer() {
 
     // Verify storage amounts updated in pin contents and layout
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         let lp = net.pins.iter().find(|p| p.pin_id == launch_pin_id).expect("lp");
         let sp = net.pins.iter().find(|p| p.pin_id == storage_pin_id).expect("sp");
         assert_eq!(lp.contents.get(&WATER_P1_TYPE_ID).copied(), Some(3350));
@@ -312,7 +312,7 @@ async fn test_planetary_interaction_expedited_transfer() {
     assert_eq!(xfer_tuple_2[0].as_i64(), Some(expected_ft_2));
     assert_eq!(xfer_tuple_2[1].as_i64(), Some(expected_ft_2));
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         let lp = net.pins.iter().find(|p| p.pin_id == launch_pin_id).expect("lp");
         let sp = net.pins.iter().find(|p| p.pin_id == storage_pin_id).expect("sp");
         assert_eq!(lp.contents.get(&WATER_P1_TYPE_ID).copied(), Some(3400));
@@ -323,7 +323,7 @@ async fn test_planetary_interaction_expedited_transfer() {
 #[tokio::test]
 async fn test_planetary_interaction_launch_commodities_v24() {
     // parity: feat:pi.launch, rpc:planetMgr.UserLaunchCommodities
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -374,7 +374,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
         .expect("ext pin id");
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(cc) = net.pins.iter_mut().find(|p| p.pin_id == cc_pin_id) {
             cc.contents.insert(WATER_P1_TYPE_ID, 2_800);
             cc.contents.insert(2268, 250); // Aqueous Liquids P0 for multi-commodity launch
@@ -385,7 +385,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
         if let Some(ext) = net.pins.iter_mut().find(|p| p.pin_id == ext_pin_id) {
             ext.contents.insert(WATER_P1_TYPE_ID, 50);
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
         seed_cargo_item(snap, WATER_P1_TYPE_ID, char_id, ship_id, 100);
         seed_cargo_item(snap, 2268, char_id, ship_id, 150);
     });
@@ -586,7 +586,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     assert!(comms_entries.contains(&(PyRep::Integer(WATER_P1_TYPE_ID as i64), PyRep::Integer(200))));
 
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         let cc = net.pins.iter().find(|p| p.pin_id == cc_pin_id).expect("cc");
         assert_eq!(cc.contents.get(&WATER_P1_TYPE_ID).copied(), Some(2_600));
         assert_eq!(cc.contents.get(&2268).copied(), Some(150));
@@ -667,7 +667,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     .expect("multi-commodity ImportToColony succeeds");
     assert_eq!(get_i64(&imp_multi, "routedQuantity"), Some(100));
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         let lp = net.pins.iter().find(|p| p.pin_id == launch_pin_id).expect("lp");
         assert_eq!(lp.contents.get(&WATER_P1_TYPE_ID).copied(), Some(540));
         assert_eq!(lp.contents.get(&2268).copied(), Some(60));
@@ -796,7 +796,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
 
 #[tokio::test]
 async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges_flat_15pct_npc_fee() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -863,14 +863,14 @@ async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.balance = IskCents::from_isk(1_000_000);
         }
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(cc) = net.pins.iter_mut().find(|p| p.pin_id == cc_pin_id) {
             cc.contents.insert(WATER_P1_TYPE_ID, 500);
         }
         if let Some(lp) = net.pins.iter_mut().find(|p| p.pin_id == launchpad_pin_id) {
             lp.contents.insert(WATER_P1_TYPE_ID, 500);
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
 
         snap.structures.insert(
             poco_id,
@@ -886,10 +886,10 @@ async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges
                 ..Default::default()
             },
         );
-        eve_server::services::industry_pi::pi_helpers::save_orbital_settings(
+        eve_server_economy::services::industry_pi::pi_helpers::save_orbital_settings(
             snap,
             JITA_PLANET_ID,
-            &eve_server::services::industry_pi::pi_helpers::OrbitalCustomsSettings {
+            &eve_server_economy::services::industry_pi::pi_helpers::OrbitalCustomsSettings {
                 planet_id: JITA_PLANET_ID,
                 orbital_type_id: 2233,
                 owner_corp_id: hostile_corp_id,
@@ -966,7 +966,7 @@ async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges
     ctx.advance_secs(61);
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.remove(&poco_id);
-        snap.owner_notes.remove(&eve_server::services::industry_pi::orbital_settings_note_id(JITA_PLANET_ID));
+        snap.owner_notes.remove(&eve_server_economy::services::industry_pi::orbital_settings_note_id(JITA_PLANET_ID));
         snap.corp_customs_offices.remove(&hostile_corp_id);
     });
     let expected_ft_2 = ctx.now_blueos_filetime_ticks();

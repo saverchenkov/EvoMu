@@ -143,7 +143,7 @@ async fn sovereignty_hub_startup_fuel_workforce_relay_and_planet_resources() {
     let db_path = std::env::temp_dir().join(format!("evomu_shard4_sov_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("sqlite open"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let temp_planet = ctx
@@ -355,7 +355,7 @@ async fn sovereignty_skyhook_reagent_scaling_and_mercenary_den() {
         "quasar:eveProto/generated/eve_public/sovereignty/mercenaryden/activity/api/requests_pb2.pyj",
         "quasar:eveProto/generated/eve_public/sovereignty/mercenaryden/activity/api/notices_pb2.pyj",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let skyhook_id = 1_000_920_001i64;
@@ -576,7 +576,7 @@ async fn sovereignty_skyhook_reagent_scaling_and_mercenary_den() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pirate_insurgency_corruption_suppression_and_space_cdn() {
     const JITA: u32 = 30_000_142;
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut player = sess(33, PILOT_ID, CORP_ID, JITA, 0);
@@ -654,7 +654,7 @@ async fn skyhook_live_combat_destruction_lifecycle_and_hub_reconciliation() {
     use eve_server::services::station_structure::structure_lifecycle_rpc::apply_live_combat_damage_to_upwell_structure;
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let (sys_a, planet_id, _planet_wf, sys_b) = std::iter::once(SYS_A)
@@ -1074,7 +1074,7 @@ async fn e2e_workforce_mecha_tooling_anti_duplication_and_export_cascade() {
     use eve_server::services::sov_services::TYPE_SUPERIONIC_ICE;
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let t0 = ctx.now_unix();
 
@@ -1678,7 +1678,7 @@ async fn e2e_skyhook_zero_shield_in_theft_window_reinforces_and_destructs_or_rep
     use eve_server::services::station_structure::structure_lifecycle_rpc::apply_live_combat_damage_to_upwell_structure;
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let t0 = ctx.now_unix();
 
@@ -2038,7 +2038,7 @@ async fn e2e_skyhook_tombstone_mercden_vuln_expiry_and_combat_hub_cleanup() {
     };
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let alliance_id: i64 = 99_900_999;

@@ -22,7 +22,7 @@ pub const SLEEPER_BLUE_LOOT_ORDERS: &[(TypeId, i64)] = &[
 ];
 
 /// Returns `true` when `order` is one of the permanent NPC buy orders for Sleeper blue loot.
-pub(crate) fn is_permanent_npc_sleeper_buy_order(order: &MarketOrderRecord) -> bool {
+pub fn is_permanent_npc_sleeper_buy_order(order: &MarketOrderRecord) -> bool {
     order.is_npc
         && order.is_bid
         && SLEEPER_BLUE_LOOT_ORDERS
@@ -62,25 +62,25 @@ pub fn round_to_4_sig_fig_price(price_isk: f64) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) struct MarketOrderMeta {
-    pub(crate) range: i64,
-    pub(crate) duration: i64,
-    pub(crate) issue_unix: u64,
+pub struct MarketOrderMeta {
+    pub range: i64,
+    pub duration: i64,
+    pub issue_unix: u64,
     #[serde(default)]
-    pub(crate) order_state: Option<u8>,
+    pub order_state: Option<u8>,
     #[serde(default)]
-    pub(crate) account_key: Option<u16>,
+    pub account_key: Option<u16>,
     #[serde(default)]
-    pub(crate) final_vol_remaining: Option<i32>,
+    pub final_vol_remaining: Option<i32>,
     #[serde(default)]
-    pub(crate) closed_unix: Option<u64>,
+    pub closed_unix: Option<u64>,
 }
 
 fn market_order_meta_note_id(order_id: i64) -> i64 {
     -(4_000_000_000_000_i64.saturating_add(order_id.abs()))
 }
 
-pub(crate) fn save_market_order_meta(
+pub fn save_market_order_meta(
     snap: &mut eve_db::WorldStateSnapshot,
     order_id: i64,
     meta: MarketOrderMeta,
@@ -141,7 +141,7 @@ pub(crate) fn save_market_order_meta(
     );
 }
 
-pub(crate) fn load_market_order_meta(
+pub fn load_market_order_meta(
     snap: &eve_db::WorldStateSnapshot,
     o: &MarketOrderRecord,
     default_unix: u64,
@@ -192,7 +192,7 @@ pub(crate) fn load_market_order_meta(
 }
 
 /// Returns `true` when `o` is a non-NPC active order whose duration has elapsed as of `now_unix`.
-pub(crate) fn is_order_expired(
+pub fn is_order_expired(
     snap: &eve_db::WorldStateSnapshot,
     o: &MarketOrderRecord,
     now_unix: u64,
@@ -214,20 +214,20 @@ pub(crate) fn is_order_expired(
 
 /// Sweeps expired non-NPC orders (`issue_unix + duration * 86_400 <= now_unix`), refunding buy
 /// order escrow or returning sell order items to hangar/deliveries (`feat:market.order-expiry-history`).
-pub(crate) fn has_expired_orders(snap: &eve_db::WorldStateSnapshot, now_unix: u64) -> bool {
+pub fn has_expired_orders(snap: &eve_db::WorldStateSnapshot, now_unix: u64) -> bool {
     snap.market_orders
         .values()
         .any(|o| is_order_expired(snap, o, now_unix))
 }
 
-pub(crate) fn sweep_expired_orders(
+pub fn sweep_expired_orders(
     snap: &mut eve_db::WorldStateSnapshot,
     now_unix: u64,
 ) -> Vec<(i64, i64, bool, TypeId, i64)> {
     sweep_expired_orders_filtered(snap, now_unix, None)
 }
 
-pub(crate) fn sweep_expired_orders_filtered(
+pub fn sweep_expired_orders_filtered(
     snap: &mut eve_db::WorldStateSnapshot,
     now_unix: u64,
     owner_filter: Option<(i64, Option<i64>)>,
@@ -707,7 +707,7 @@ fn seed_market_catalog_internal(
 }
 
 /// Returns `true` when any selected CONCORD/DED NPC station lacks an active permanent Sleeper buy order.
-pub(crate) fn needs_sleeper_blue_loot_seed(
+pub fn needs_sleeper_blue_loot_seed(
     snap: &eve_db::WorldStateSnapshot,
     sde: &SdeRegistry,
 ) -> bool {

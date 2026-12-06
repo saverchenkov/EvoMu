@@ -43,7 +43,7 @@ pub(crate) fn fast_ctx() -> ServerContext {
     });
     let db = std::sync::Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -6745,7 +6745,7 @@ async fn test_pve_seasonal_sqlite_restart_hacking_and_repeat_hack_guard() {
     let base_unix = 1_776_100_000_u64;
     let repo1 = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp_db).expect("open sqlite repo1"));
     repo1.with_mut_snapshot(|s| *s = demo_snap);
-    let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&repo1)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&repo1)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx1.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(base_unix)));
 
     let (mut sess1, _ship1) = setup_pilot(&ctx1, PILOT_A, JITA).await;
@@ -6784,7 +6784,7 @@ async fn test_pve_seasonal_sqlite_restart_hacking_and_repeat_hack_guard() {
             "#[serde(skip)] transient_items must not contain SHK relay right after SQLite reopen"
         );
     });
-    let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&repo2)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&repo2)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(base_unix + 30)));
     let (mut sess2, ship2) = setup_pilot(&ctx2, PILOT_A, JITA).await;
     equip_data_analyzer_and_hacking(&ctx2, PILOT_A, JITA, ship2, 587);

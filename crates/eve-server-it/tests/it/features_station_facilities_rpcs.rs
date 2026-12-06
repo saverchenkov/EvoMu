@@ -45,7 +45,7 @@ fn open_ctx(db_path: &Path, now_unix: u64) -> (ServerContext, Arc<VirtualServerC
     }
     let clock = Arc::new(VirtualServerClock::with_fixed_base(now_unix));
     repo.set_clock(clock.clone());
-    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }
@@ -244,7 +244,7 @@ async fn test_b29_corp_invite_join_kick_quit_lifecycle() {
         "feat:lifecycle.corp-kick-online-session",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         snap.accounts.insert(
@@ -561,7 +561,7 @@ async fn test_b29_fleet_grace_invite_and_death_courier_lifecycle() {
         "feat:lifecycle.courier-package-destroyed",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (cargo_1, cargo_2) = (620_003i64, 620_004i64);
     ctx.db.with_mut_snapshot(|snap| {

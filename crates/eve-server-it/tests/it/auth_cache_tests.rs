@@ -1594,7 +1594,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
         let ctx1 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db1,
-        ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx1.advance_secs_without_sim_clock_rebase(791_825);
         ctx1.advance_virtual_clock(120);
         assert_eq!(ctx1.clock().offset_secs(), 791_945);
@@ -1617,7 +1617,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
         let ctx2 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db2,
-        ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         assert_eq!(ctx2.unrebased_clock_offset_secs(), 791_825);
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
         let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
@@ -1660,7 +1660,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
                 .expect("migrated unrebased offset"),
             791_945
         );
-        let ctx3 = eve_server::router::ServerContext::with_sde_and_repository(sde, db3).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx3 = eve_server::router::ServerContext::with_sde_and_repository(sde, db3).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
         let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
         let reply = handle(&ctx3, &mut sess, "machoNet", "GetTime", &[], &kw)

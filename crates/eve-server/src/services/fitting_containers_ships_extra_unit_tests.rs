@@ -874,34 +874,7 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
 }
 
 #[tokio::test]
-async fn pi_import_export_and_bay_move_boundary_mutants() {
-    use crate::services::station_structure_handlers::{
-        save_orbital_settings, OrbitalCustomsSettings,
-    };
-
-    let pi_note_id = |cid: i64, pid: i64| -> i64 {
-        let mixed = ((cid.unsigned_abs() & 0xFFFF_FFFF) << 24)
-            ^ (pid.unsigned_abs() & 0xFFFF_FFFF);
-        -((mixed as i64).max(1) + 3_000_000_000_000)
-    };
-    let read_pin_qty = |snap: &eve_db::WorldStateSnapshot,
-                        cid: i64,
-                        pid: i64,
-                        pin_id: i64,
-                        tid: u32|
-     -> Option<u64> {
-        let note = snap.owner_notes.get(&pi_note_id(cid, pid))?;
-        let val: serde_json::Value = serde_json::from_str(&note.note).ok()?;
-        let pin = val
-            .get("pins")?
-            .as_array()?
-            .iter()
-            .find(|p| p.get("pin_id").and_then(|v| v.as_i64()) == Some(pin_id))?;
-        pin.get("contents")?
-            .get(tid.to_string())?
-            .as_u64()
-    };
-
+async fn container_and_bay_move_boundary_mutants() {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let mut sde = eve_testkit::TestSde::with_canonical_seed();
     let base_tpl = sde.types.get(&587).unwrap().clone();
@@ -916,9 +889,6 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
             sde.types.insert(tid, t);
         }
     };
-    ensure_t(&mut sde, 2256, 1030, 41, 100.0, 10_000.0); // Launchpad pin
-    ensure_t(&mut sde, 2257, 1029, 41, 100.0, 10_000.0); // Storage pin (non-launchpad)
-    ensure_t(&mut sde, 996_001, 1042, 43, 0.38, 0.0);     // P1 Commodity
     ensure_t(&mut sde, 996_002, 513, 6, 10_000.0, 50_000.0); // Freighter
     ensure_t(&mut sde, 996_003, 1247, 2, 10.0, 100.0);    // Siphon
     ensure_t(&mut sde, 996_004, 12, 2, 10.0, 100.0);      // Generic container
@@ -936,17 +906,11 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
             .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED),
     );
     let char_id = 90_000_001_i64;
-    let corp_id = 98_000_001_i64;
     let sys_id = 30_000_142_u32;
-    let planet_id = 40_000_001_i64;
-    let launchpad_pin_id = 7_000_001_i64;
-    let storage_pin_id = 7_000_002_i64;
-    let orbital_id = 1_000_000_700_001_i64;
 
     let mut sess = SessionState::new(91_602);
     sess.user_id = Some(1);
     sess.character_id = Some(char_id);
-    sess.corporation_id = Some(corp_id);
     sess.solar_system_id = Some(sys_id);
     ctx.sync_session(&mut sess);
     let kw = HashMap::new();
@@ -975,138 +939,7 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
     assert_eq!(validate_single_item_can_be_opened(&ctx, char_id, 9_999_998).await.unwrap_err().code, "ItemNotFound");
     assert_eq!(validate_single_item_can_be_opened(&ctx, char_id, unpackaged_cont_id).await.unwrap_err().code, "CantOpenPackagedItem");
 
-    // 2. ImportExportWithPlanet validation + ByItemId + ByTypeId multi-stack + Export merge + Tax
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(0)], &kw, None)
-            .await.unwrap_err().code,
-        "PinNotFound"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(launchpad_pin_id), PyRep::None, PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidTransferArguments"
-    );
-
-    let imp_by_item_id = 890_010_i64;
-    let imp_stack_a = 890_011_i64;
-    let imp_stack_b = 890_012_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.structures.insert(orbital_id, eve_db::UpwellStructureRecord {
-            structure_id: orbital_id,
-            type_id: 2233,
-            owner_corp_id: corp_id,
-            solar_system_id: sys_id,
-            name: format!("Orbital:{planet_id}"),
-            ..Default::default()
-        });
-        snap.planetary_colonies.insert((char_id, planet_id), eve_db::PlanetaryColonyRecord {
-            planet_id,
-            owner_id: char_id,
-            solar_system_id: sys_id,
-            command_center_level: 4,
-            pins_count: 2,
-            extracted_commodities: HashMap::new(),
-            last_extracted_unix: 0,
-        });
-        let nid = pi_note_id(char_id, planet_id);
-        let net_json = serde_json::json!({
-            "pins": [
-                {
-                    "pin_id": launchpad_pin_id,
-                    "type_id": 2256u32,
-                    "latitude": 0.0_f64,
-                    "longitude": 0.0_f64,
-                    "schematic_id": null,
-                    "cpu_usage": 0.0_f64,
-                    "pg_usage": 0.0_f64,
-                    "contents": { "996001": 50u64 }
-                },
-                {
-                    "pin_id": storage_pin_id,
-                    "type_id": 2257u32,
-                    "latitude": 0.0_f64,
-                    "longitude": 0.0_f64,
-                    "schematic_id": null,
-                    "cpu_usage": 0.0_f64,
-                    "pg_usage": 0.0_f64,
-                    "contents": {}
-                }
-            ],
-            "links": [],
-            "routes": [],
-            "cpu_used": 0.0_f64,
-            "cpu_max": 0.0_f64,
-            "pg_used": 0.0_f64,
-            "pg_max": 0.0_f64
-        })
-        .to_string();
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -1,
-                item_id: planet_id,
-                label: format!("pi_net:{char_id}:{planet_id}"),
-                note: net_json,
-                timestamp_unix: 0,
-            },
-        );
-        snap.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            eve_db::PlanetaryColonyLayoutRecord {
-                pins: vec![
-                    eve_db::PlanetaryPinRecord {
-                        pin_id: launchpad_pin_id,
-                        type_id: 2256,
-                        latitude: 0.0,
-                        longitude: 0.0,
-                        schematic_id: None,
-                        install_time_unix: None,
-                        expiry_time_unix: None,
-                        last_cycle_start_unix: None,
-                        contents: vec![eve_db::PlanetaryPinContentRecord {
-                            type_id: 996_001,
-                            amount: 50,
-                        }],
-                    },
-                    eve_db::PlanetaryPinRecord {
-                        pin_id: storage_pin_id,
-                        type_id: 2257,
-                        latitude: 0.0,
-                        longitude: 0.0,
-                        schematic_id: None,
-                        install_time_unix: None,
-                        expiry_time_unix: None,
-                        last_cycle_start_unix: None,
-                        contents: Vec::new(),
-                    },
-                ],
-                links: Vec::new(),
-                routes: Vec::new(),
-            },
-        );
-        save_orbital_settings(snap, planet_id, &OrbitalCustomsSettings {
-            planet_id,
-            orbital_type_id: 2233,
-            owner_corp_id: corp_id,
-            corporation_tax_rate: 0.05,
-            alliance_tax_rate: 0.05,
-            standing_high_tax_rate: 0.05,
-            standing_good_tax_rate: 0.05,
-            standing_neutral_tax_rate: 0.05,
-            standing_bad_tax_rate: 0.05,
-            standing_horrible_tax_rate: 0.05,
-            allow_alliance: true,
-            allow_standings: true,
-            minimum_standing: -10.0,
-        });
-        snap.items.insert(imp_by_item_id, mk_item(imp_by_item_id, 996_001, char_id, orbital_id, InventoryFlag::Hangar, 10, false));
-        snap.items.insert(imp_stack_a, mk_item(imp_stack_a, 996_001, char_id, orbital_id, InventoryFlag::Hangar, 5, false));
-        snap.items.insert(imp_stack_b, mk_item(imp_stack_b, 996_001, char_id, orbital_id, InventoryFlag::Hangar, 10, false));
-        snap.characters.get_mut(&char_id).unwrap().balance = eve_db::IskCents(100_000_000_00);
-    });
-
-    // Container-in-container & SMA/FleetHangar validation arms
+    // 2. Container-in-container & SMA/FleetHangar validation arms
     assert_eq!(validate_container_and_bay_move(&ctx, char_id, siphon_id, assembled_cont_id, 5, &kw, None).unwrap_err().code, "CannotPutContainerInContainer");
     let no_bay_ship = 890_005_i64;
     let sma_ship = 890_006_i64;
@@ -1122,85 +955,10 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
     assert_eq!(validate_container_and_bay_move(&ctx, char_id, siphon_id, sma_ship, 90, &kw, None).unwrap_err().code, "CannotStoreCargoInSMA");
     assert_eq!(validate_container_and_bay_move(&ctx, char_id, freighter_id, sma_ship, 90, &kw, None).unwrap_err().code, "SMAAccessDenied");
     assert_eq!(validate_container_and_bay_move(&ctx, char_id, freighter_id, sma_ship, 155, &kw, None).unwrap_err().code, "FleetHangarAccessDenied");
-
-    // Storage pin fails InvalidPinTypeForLaunch
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess, "invbroker", None, "ImportExportWithPlanet",
-            &[PyRep::Integer(orbital_id), PyRep::Integer(storage_pin_id), PyRep::Dict(vec![(PyRep::Integer(imp_by_item_id), PyRep::Integer(1))]), PyRep::None],
-            &kw, None,
-        ).await.unwrap_err().code,
-        "InvalidPinTypeForLaunch"
-    );
-
-    // Import 1 unit ByTypeId first to verify positive transfer, then 30_000-unit overflow -> LaunchpadCapacityExceeded
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess, "invbroker", None, "ImportExportWithPlanet",
-            &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(1))]), PyRep::None],
-            &kw, None,
-        ).await.unwrap(),
-        PyRep::None
-    );
-    let huge_stack = 890_099_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.items.insert(huge_stack, mk_item(huge_stack, 996_001, char_id, orbital_id, InventoryFlag::Hangar, 30_000, false));
-    });
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess, "invbroker", None, "ImportExportWithPlanet",
-            &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(huge_stack), PyRep::Integer(30_000))]), PyRep::None],
-            &kw, None,
-        ).await.unwrap_err().code,
-        "LaunchpadCapacityExceeded"
-    );
-    ctx.db.with_mut_snapshot(|snap| { snap.items.remove(&huge_stack); });
-
-    // Import 5 units ByItemId + export 20 units (merges into existing hangar stack!)
-    let journal_before = ctx.db.with_snapshot(|s| s.wallet_journal.len());
-    let corp_bal_before = ctx.db.with_snapshot(|s| s.corporations[&corp_id].division_balance(1).0);
-    let total_before: i32 = ctx.db.with_snapshot(|snap| {
-        snap.items.values()
-            .filter(|i| i.owner_id == char_id && i.location_id == orbital_id && i.type_id == 996_001)
-            .map(|i| i.quantity)
-            .sum()
-    });
-    let pi_ok = ctx.dispatch_rpc(
-        &mut sess, "invbroker", None, "ImportExportWithPlanet",
-        &[
-            PyRep::Integer(orbital_id),
-            PyRep::Integer(launchpad_pin_id),
-            PyRep::Dict(vec![(PyRep::Integer(imp_by_item_id), PyRep::Integer(5))]),
-            PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(20))]),
-        ],
-        &kw, None,
-    ).await.unwrap();
-    assert_eq!(pi_ok, PyRep::None);
-
-    ctx.db.with_snapshot(|snap| {
-        let total_after: i32 = snap.items.values()
-            .filter(|i| i.owner_id == char_id && i.location_id == orbital_id && i.type_id == 996_001)
-            .map(|i| i.quantity)
-            .sum();
-        assert_eq!(total_after, total_before - 5 + 20);
-        assert_eq!(read_pin_qty(snap, char_id, planet_id, launchpad_pin_id, 996_001), Some(36)); // 50 + 1 + 5 - 20 = 36
-        assert!(snap.wallet_journal.len() > journal_before);
-        assert!(snap.corporations[&corp_id].division_balance(1).0 >= corp_bal_before);
-    });
-
-    // Multi-stack ByTypeId import consuming across remaining hangar stacks
-    ctx.dispatch_rpc(
-        &mut sess, "invbroker", None, "ImportExportWithPlanet",
-        &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(16))]), PyRep::None],
-        &kw, None,
-    ).await.unwrap();
-    ctx.db.with_snapshot(|snap| {
-        assert_eq!(read_pin_qty(snap, char_id, planet_id, launchpad_pin_id, 996_001), Some(52));
-    });
 }
 
 #[tokio::test]
-async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
+async fn invbroker_misc_crystal_damage_and_fit_fitting_edge_cases() {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let mut sde = eve_testkit::TestSde::with_canonical_seed();
     let base_tpl = sde.types.get(&587).unwrap().clone();
@@ -1233,13 +991,6 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
     depot_t.volume = 50.0;
     sde.types.insert(997_004, depot_t);
 
-    let mut pi_comm_t = base_tpl.clone();
-    pi_comm_t.type_id = 997_005;
-    pi_comm_t.group_id = 1042;
-    pi_comm_t.category_id = 43;
-    pi_comm_t.volume = 0.38;
-    sde.types.insert(997_005, pi_comm_t);
-
     let mut cont_t = base_tpl.clone();
     cont_t.type_id = 997_006;
     cont_t.group_id = 340;
@@ -1259,9 +1010,6 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
         mt.volume = 1.0;
         mt.effect_ids = vec![eff];
         sde.types.insert(tid, mt);
-    }
-    if let Some(ss) = sde.solar_systems.get_mut(&30_000_144) {
-        ss.security_status = 0.9;
     }
 
     let ctx = Arc::new(
@@ -1537,241 +1285,6 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
     let mut space_sess = sess.clone();
     space_sess.station_id = None;
     assert_eq!(validate_ship_module_unfit_auth(&ctx, &space_sess, char_id, &ok_ship_mod, station_id).await.unwrap_err().code, "InvalidFittingTarget");
-
-    // 5. PI transfer validation & lookup error branches
-    let planet_id = 40_000_002_i64;
-    let pin_id = 7_100_001_i64;
-    let other_sys_orb = 1_000_000_710_002_i64;
-    let pi_remote_item = 895_010_i64;
-    let pi_small_item = 895_011_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.planetary_colonies.insert((char_id, planet_id), eve_db::PlanetaryColonyRecord {
-            planet_id,
-            owner_id: char_id,
-            solar_system_id: 30_000_144, // different system
-            command_center_level: 3,
-            pins_count: 1,
-            extracted_commodities: HashMap::new(),
-            last_extracted_unix: 0,
-        });
-        let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
-            ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
-        let nid = -((mixed as i64).max(1) + 3_000_000_000_000);
-        let net_json = serde_json::json!({
-            "pins": [{
-                "pin_id": pin_id,
-                "type_id": 2256u32,
-                "latitude": 0.0_f64,
-                "longitude": 0.0_f64,
-                "schematic_id": null,
-                "cpu_usage": 0.0_f64,
-                "pg_usage": 0.0_f64,
-                "contents": { "997005": 5u64 }
-            }],
-            "links": [],
-            "routes": [],
-            "cpu_used": 0.0_f64,
-            "cpu_max": 0.0_f64,
-            "pg_used": 0.0_f64,
-            "pg_max": 0.0_f64
-        })
-        .to_string();
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -1,
-                item_id: planet_id,
-                label: format!("pi_net:{char_id}:{planet_id}"),
-                note: net_json,
-                timestamp_unix: 0,
-            },
-        );
-        snap.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            eve_db::PlanetaryColonyLayoutRecord {
-                pins: vec![eve_db::PlanetaryPinRecord {
-                    pin_id,
-                    type_id: 2256,
-                    latitude: 0.0,
-                    longitude: 0.0,
-                    schematic_id: None,
-                    install_time_unix: None,
-                    expiry_time_unix: None,
-                    last_cycle_start_unix: None,
-                    contents: vec![eve_db::PlanetaryPinContentRecord {
-                        type_id: 997_005,
-                        amount: 5,
-                    }],
-                }],
-                links: Vec::new(),
-                routes: Vec::new(),
-            },
-        );
-        snap.structures.insert(other_sys_orb, eve_db::UpwellStructureRecord {
-            structure_id: other_sys_orb,
-            type_id: 2233,
-            owner_corp_id: corp_id,
-            solar_system_id: 30_000_144,
-            name: "OrbitalOther".into(),
-            ..Default::default()
-        });
-        snap.items.insert(pi_remote_item, mk_item(pi_remote_item, 997_005, char_id, station_id, InventoryFlag::Hangar, 5, false));
-        snap.items.insert(pi_small_item, mk_item(pi_small_item, 997_005, char_id, ship_id, InventoryFlag::Cargo, 2, false));
-    });
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::String("bad".into()), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidTransferArguments"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("bad", PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidCommodity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("997005", PyRep::Integer(0))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidCommodityQuantity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ColonyNotFound"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(0), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ColonyNotFound"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ColonyNotInCurrentSystem"
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = 30_000_144;
-            ch.station_id = None;
-        }
-    });
-    sess.station_id = None;
-    sess.solar_system_id = Some(30_000_144);
-    ctx.sync_session(&mut sess);
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_remote_item), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ColocationRequired"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_small_item), PyRep::Integer(10))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InsufficientCommodityQuantity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(10))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InsufficientCommodityQuantity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(999_999), PyRep::Integer(1))])], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidCommodity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(50))])], &kw, None)
-            .await.unwrap_err().code,
-        "InsufficientCommoditiesForRouting"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(1_000_000_999), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ItemNotFound"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_006), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidCommodity"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(3645), PyRep::Integer(1))]), PyRep::None], &kw, None)
-            .await.unwrap_err().code,
-        "ItemNotFound"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(i64::from(i32::MAX) + 1))])], &kw, None)
-            .await.unwrap_err().code,
-        "InvalidCommodityQuantity"
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
-            ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
-        let nid = -((mixed as i64).max(1) + 3_000_000_000_000);
-        let net_json = serde_json::json!({
-            "pins": [{
-                "pin_id": pin_id,
-                "type_id": 2256u32,
-                "latitude": 0.0_f64,
-                "longitude": 0.0_f64,
-                "schematic_id": null,
-                "cpu_usage": 0.0_f64,
-                "pg_usage": 0.0_f64,
-                "contents": { "997005": 120_000u64 }
-            }],
-            "links": [],
-            "routes": [],
-            "cpu_used": 0.0_f64,
-            "cpu_max": 0.0_f64,
-            "pg_used": 0.0_f64,
-            "pg_max": 0.0_f64
-        })
-        .to_string();
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -1,
-                item_id: planet_id,
-                label: format!("pi_net:{char_id}:{planet_id}"),
-                note: net_json,
-                timestamp_unix: 0,
-            },
-        );
-        snap.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            eve_db::PlanetaryColonyLayoutRecord {
-                pins: vec![eve_db::PlanetaryPinRecord {
-                    pin_id,
-                    type_id: 2256,
-                    latitude: 0.0,
-                    longitude: 0.0,
-                    schematic_id: None,
-                    install_time_unix: None,
-                    expiry_time_unix: None,
-                    last_cycle_start_unix: None,
-                    contents: vec![eve_db::PlanetaryPinContentRecord {
-                        type_id: 997_005,
-                        amount: 120_000,
-                    }],
-                }],
-                links: Vec::new(),
-                routes: Vec::new(),
-            },
-        );
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.balance = eve_db::IskCents(0);
-        }
-    });
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(100_000))])], &kw, None)
-            .await.unwrap_err().code,
-        "CustomsOfficeCapacityExceeded"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(5_000))])], &kw, None)
-            .await.unwrap_err().code,
-        "InsufficientFunds"
-    );
 
     let bound_pw = BoundObjectEntry {
         bound_id: 2,

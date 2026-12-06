@@ -144,7 +144,7 @@ async fn test_npc_archetypes_dynamically_derived_from_sde() {
         "feat:npc.sleepers",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_002_537;
     let char_id = 91_000_050;
     let ship_id = 101_000_050;
@@ -322,7 +322,7 @@ async fn test_ess_mgr_prime_cache_result_canonical() {
     // parity: rpc:essMgr.prime_cache_result
     eve_testkit::attest(&["rpc:essMgr.prime_cache_result"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx, 8051, CHAR_ID, SHIP_ID, NULLSEC_SYS_ID).await;
 
@@ -457,7 +457,7 @@ async fn test_npc_standings_aggression_player_drones_and_navy_police() {
         "feat:npc.npc-standings-aggression",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = HIGHSEC_JITA_SYS_ID; // Highsec Jita (security ~0.95 -> 1.0, Faction Police threshold -2.0)
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
 

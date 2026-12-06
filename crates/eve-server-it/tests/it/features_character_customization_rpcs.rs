@@ -90,7 +90,7 @@ fn seed_market_char(ctx: &ServerContext, cid: i64, corp: u32, isk: i64, plex: i6
 
 #[tokio::test]
 async fn test_b23_skinr_sequencing_and_paragon_hub_listing() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let seller_cid: u32 = 95_230_001;
     let buyer_cid: u32 = 95_230_002;
     let corp_id: u32 = 98_230_001;
@@ -233,7 +233,7 @@ async fn test_b23_skinr_sequencing_and_paragon_hub_listing() {
 
 #[tokio::test]
 async fn test_b23_sec_status_caps_tags_outlaw_and_faction_police() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id: i64 = 95_230_010;
     let ship_id: i64 = 105_230_010;
     let pod_id: i64 = 105_230_011;
@@ -408,7 +408,7 @@ async fn test_b23_sec_status_caps_tags_outlaw_and_faction_police() {
 
 #[tokio::test]
 async fn test_b23_weapon_timer_scope_and_pvp_logoff_renewal() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id: i64 = 95_230_020;
     let ship_id: i64 = 105_230_020;
     let mut sess = setup_pilot_in_space(&ctx, 952_320, char_id, 98_230_004, ship_id, 621, UEDAMA_SYS, DVec3::ZERO).await;
@@ -480,7 +480,7 @@ async fn test_b23_weapon_timer_scope_and_pvp_logoff_renewal() {
 
 #[tokio::test]
 async fn test_b23_concord_response_scaling_and_highsec_criminal_restrictions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _ = concord_response_delay_sec(0.5);
     for (sec, expected_delay) in [
         (0.5, 19.0),
@@ -617,7 +617,7 @@ async fn test_b23_concord_response_scaling_and_highsec_criminal_restrictions() {
 
 #[tokio::test]
 async fn test_b23_suspect_looting_ess_and_criminal_wreck_auto_abandon() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let thief_id: i64 = 95_230_040;
     let thief_ship: i64 = 105_230_040;
     let owner_id: i64 = 95_230_041;
@@ -718,7 +718,7 @@ async fn test_b23_suspect_looting_ess_and_criminal_wreck_auto_abandon() {
 
 #[tokio::test]
 async fn test_b23_limited_engagement_duel_safety_and_third_party_assistance() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p1_id: i64 = 95_230_050;
     let p1_ship: i64 = 105_230_050;
     let p2_id: i64 = 95_230_051;
@@ -818,7 +818,7 @@ const TAMA_SYS: u32 = 30_002_813; // 0.3
 
 #[tokio::test]
 async fn test_b23_abyssal_suspect_flag_on_exit_not_entry() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id: i64 = 95_230_101;
     let ship_id: i64 = 105_230_101;
     let sys_07 = ctx
@@ -899,7 +899,7 @@ async fn test_b23_abyssal_suspect_flag_on_exit_not_entry() {
 
 #[tokio::test]
 async fn test_b23_war_interference_and_command_burst_filtering() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let corp_a: i64 = 98_230_201;
     let corp_b: i64 = 98_230_202;
     let corp_c: i64 = 98_230_203;
@@ -1069,7 +1069,7 @@ async fn test_b23_war_interference_and_command_burst_filtering() {
 
 #[tokio::test]
 async fn test_b23_le_interference_concord_and_jump_into_highsec_concord() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p1: i64 = 95_230_301;
     let s1: i64 = 105_230_301;
     let p2: i64 = 95_230_302;
@@ -1144,7 +1144,7 @@ async fn test_b23_skinr_plex_pricing_and_sec_office_tag_remediation() {
     use eve_db::{IskCents, TrainedSkillRecord};
     use eve_server::quasar_gateway::STATUS_OK;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid: u32 = 95_230_401;
     let corp_id: u32 = 98_230_401;
     let mut sess = crate::common::station_pilot_session(

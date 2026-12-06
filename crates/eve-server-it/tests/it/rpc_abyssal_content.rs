@@ -98,7 +98,7 @@ async fn setup_pilot_in_space(
 
 #[tokio::test]
 async fn test_abyssal_mgr_lifecycle_and_gate_activations() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = setup_pilot_in_space(&ctx, 9_201, "demo", "demo-secret", PILOT1).await;
 
@@ -185,7 +185,7 @@ async fn test_abyssal_mgr_lifecycle_and_gate_activations() {
 
 #[tokio::test]
 async fn test_abyssal_content_manager_generation_and_reports() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = setup_pilot_in_space(&ctx, 9_202, "demo", "demo-secret", PILOT1).await;
 
@@ -250,7 +250,7 @@ async fn test_abyssal_content_manager_generation_and_reports() {
 #[tokio::test]
 async fn test_abyssal_deployment_from_non_jita_origin_system() {
     const NON_JITA_SYS: SolarSystemId = 30_002_537; // Amamake
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut sess = SessionState::new(9_203);

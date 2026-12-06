@@ -223,7 +223,7 @@ fn make_structure(
 
 #[tokio::test]
 async fn lancer_disruptive_lance_lowsec_safety_and_multi_stack_fuel_rollback() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     ensure_third_pilot(&ctx);
 
@@ -425,7 +425,7 @@ async fn lancer_disruptive_lance_lowsec_safety_and_multi_stack_fuel_rollback() {
 
 #[tokio::test]
 async fn titan_doomsday_atomic_fuel_capacitor_and_timer_preservation_across_invalid_targets() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
 
     let lowsec_sys: u32 = 30_000_144;

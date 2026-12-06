@@ -101,7 +101,7 @@ fn grant_skills(ctx: &ServerContext, char_id: i64, skills: &[(u32, u8)]) {
 
 #[tokio::test]
 async fn test_b42_abyssal_cache_and_spatial_clouds() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -184,7 +184,7 @@ async fn test_b42_abyssal_cache_and_spatial_clouds() {
 }
 #[tokio::test]
 async fn test_b42_mining_foreman_burst_and_mutadaptive_rar() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142_u32;
@@ -290,7 +290,7 @@ async fn test_b42_mining_foreman_burst_and_mutadaptive_rar() {
 
 #[tokio::test]
 async fn test_b42_overheat_rack_heat_and_damage_propagation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ship_id = 742_020_001_i64;
     let mut fit_no_skill = ShipFittingEngine::from_sde(ship_id, 638, &ctx.sde);
     let mut fit_thermo5 = ShipFittingEngine::from_sde(ship_id, 638, &ctx.sde);
@@ -331,7 +331,7 @@ async fn test_b42_stasis_grappler_and_mjd_spool() {
     eve_testkit::attest(&[
         "feat:modules.stasis-grappler-mechanics",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142_u32;
@@ -434,7 +434,7 @@ async fn test_b42_warp_landing_bubbles_and_scram_shutoff() {
     eve_testkit::attest(&[
         "feat:navigation.warp-scramble-propulsion-shutoff",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142_u32;
@@ -538,7 +538,7 @@ async fn test_b42_warp_landing_bubbles_and_scram_shutoff() {
 
 #[tokio::test]
 async fn test_b42_zarzakh_and_ship_mechanics() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -730,7 +730,7 @@ mod homefront_operations_it {
     // parity: rpc:dungeonInstanceCacheMgr.GetHomefrontSiteInstances
     #[tokio::test]
     async fn test_homefront_operations_multi_role_archetypes_and_gate_restrictions() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let kw = HashMap::new();
         let jita: u32 = 30_000_142;
@@ -1334,7 +1334,7 @@ mod homefront_operations_it {
             entries.len()
         }
 
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let kw = HashMap::new();
         let jita = 30_000_142_u32;
         let perim = 30_000_144_u32;
@@ -1807,7 +1807,7 @@ mod homefront_operations_it {
 
     #[tokio::test]
     async fn homefront_raid_two_pilot_real_invbroker_add_and_multiadd_e2e() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let kw = HashMap::new();
         let jita = 30_000_142_u32;
 

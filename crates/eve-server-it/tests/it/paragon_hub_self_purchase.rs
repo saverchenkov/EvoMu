@@ -17,7 +17,7 @@ fn player_sess(sid: u64, cid: u32, corp: u32) -> SessionState {
 
 #[tokio::test]
 async fn test_b23_paragon_hub_skin_self_purchase_rejected() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let seller_cid: u32 = 95_230_901;
     let corp_id: u32 = 98_230_901;
     ctx.db.with_mut_snapshot(|s| {

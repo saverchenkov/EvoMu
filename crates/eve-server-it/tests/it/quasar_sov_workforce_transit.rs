@@ -82,7 +82,7 @@ fn encode_configure_req(hub_id: i64, cfg_bytes: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_sov_workforce_transit_relay_traversal_and_notices() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (sys_a, sys_b, sys_c) = find_transit_chain(&ctx);
     seed_hub(&ctx, HUB_A, sys_a);
     seed_hub(&ctx, HUB_B, sys_b);
@@ -170,7 +170,7 @@ async fn test_sov_workforce_transit_relay_traversal_and_notices() {
 async fn test_sov_hub_mercenaryden_and_star_resources_descriptors() {
     // parity: quasar:eveProto/generated/eve_public/sovereignty/hub/api/requests_pb2.pyj
     // parity: quasar:eveProto/generated/eve_public/sovereignty/resource/star/api/requests_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_a = 30_000_669u32;
     seed_hub(&ctx, HUB_A, sys_a);
     ctx.db.with_mut_snapshot(|snap| {
@@ -255,7 +255,7 @@ async fn test_sov_workforce_transit_disconnect_drops_starved_upgrades_to_low_pow
     const MINOR_THREAT_1: u32 = 82_499; // 200 power, 1_800 workforce, 0 fuel/hr
     const UPGRADE_ITEM_ID: i64 = 995_001;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (sys_a, sys_b, sys_c) = find_transit_chain(&ctx);
     seed_hub(&ctx, HUB_A, sys_a);
     seed_hub(&ctx, HUB_B, sys_b);

@@ -117,6 +117,30 @@ pub const RPC_MODULES: &[CompiledRpcModule] = &[
         file: "services/shipcaster_ops.rs",
         rpcs: crate::services::shipcaster_ops::RPCS,
     },
+    CompiledRpcModule {
+        file: "services/mining_advanced.rs",
+        rpcs: crate::services::mining_advanced::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/mining_compression.rs",
+        rpcs: crate::services::mining_advanced::mining_compression::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/mining_sites.rs",
+        rpcs: crate::services::mining_sites::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/inventory_stacking_ops.rs",
+        rpcs: crate::services::inventory_stacking::inventory_stacking_ops::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/inventory_bound.rs",
+        rpcs: crate::services::inventory_bound::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/inventory_fitting_rpc.rs",
+        rpcs: crate::services::inventory_fitting_rpc::RPCS,
+    },
 ];
 
 /// RPC family descriptor for `space`.

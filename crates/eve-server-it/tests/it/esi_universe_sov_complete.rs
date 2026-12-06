@@ -159,7 +159,7 @@ pub(crate) fn type_in_group(ctx: &ServerContext, group_name: &str, published: bo
 async fn test_esi_sovereignty_structures_reflect_live_sov_state() {
     // parity: rpc:sovMgr.AcquireSkyhooks
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();
@@ -408,7 +408,7 @@ async fn test_esi_sovereignty_structures_reflect_live_sov_state() {
 
 #[tokio::test]
 async fn test_esi_sovereignty_map_reflects_alliance_and_faction_sov() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router = EsiRouter::new(Arc::clone(&ctx));
     let null_sys = ctx
         .sde

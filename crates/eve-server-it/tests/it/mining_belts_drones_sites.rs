@@ -65,7 +65,7 @@ async fn activate_in_range(
 async fn test_mn15_mining_sites_gas_anomalies_signatures_sov() {
     // parity: feat:mining.gas-sites, feat:mining.ore-anomalies, feat:mining.ore-signatures, feat:mining.sov-ore-sites, rpc:sovMgr.AcquireSkyhooks
     eve_testkit::attest(&["feat:mining.gas-sites", "feat:mining.ore-anomalies", "feat:mining.ore-signatures", "feat:mining.sov-ore-sites"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = create_auth_session(&ctx, 1003).await;
     let kw = HashMap::new();

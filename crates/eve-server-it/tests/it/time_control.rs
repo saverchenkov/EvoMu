@@ -28,7 +28,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
     assert_eq!(wall_clock.tick_wall_second(), 60);
     assert!(wall_clock.now_unix_secs() >= t_resumed + 59);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let fixed_clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(fixed_clock.clone());
 
@@ -396,7 +396,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
     let recovered_pressure = (first_qty as f64)
         * 0.5_f64.powf(
             (flush_step_secs as f64)
-                / eve_server::services::industry_pi::PI_DEPLETION_RECOVERY_HALF_LIFE_SECS,
+                / eve_server_economy::services::industry_pi::PI_DEPLETION_RECOVERY_HALF_LIFE_SECS,
         );
     let expected_yield_scale = (1.0 - (recovered_pressure / 100_000.0).min(0.40)).clamp(0.15, 1.0);
     let expected_second_qty = ((first_qty as f64) * expected_yield_scale)
@@ -740,7 +740,7 @@ async fn test_machonet_get_time_sqlite_restart_preserves_clock_offset_without_wa
         let ctx1 = Arc::new(ServerContext::with_sde_and_repository(
             Arc::clone(&sde),
             db1,
-        ).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         pin_clock(&ctx1);
         ctx1.seed_demo_world_fixtures();
         ctx1.db
@@ -857,7 +857,7 @@ async fn test_machonet_get_time_sqlite_restart_preserves_clock_offset_without_wa
         let ctx2 = Arc::new(ServerContext::with_sde_and_repository(
             Arc::clone(&sde),
             db2,
-        ).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let mut harness2 = new_wire_harness(&ctx2, 99_102)
             .with_mode(ContractValidationMode::Ratcheted);
         harness2

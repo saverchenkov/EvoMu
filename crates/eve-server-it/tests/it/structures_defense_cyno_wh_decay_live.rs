@@ -33,7 +33,7 @@ const ASTRAHUS_CORE_TYPE: u32 = 56201;
 
 fn paused_ctx() -> ServerContext {
     let sde = Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"));
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

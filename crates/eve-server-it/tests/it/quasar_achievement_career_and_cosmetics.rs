@@ -92,7 +92,7 @@ fn make_admin_grant_char_and_title(char_id: u32, title_id: u32) -> Vec<u8> {
 #[tokio::test]
 async fn test_quasar_achievement_progress() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let cid = 90_000_821u32;
     seed_pilot(&ctx, cid as i64, 98_000_001);
@@ -201,7 +201,7 @@ async fn test_quasar_achievement_progress() {
 #[tokio::test]
 async fn test_quasar_career_goals() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let cid = 90_000_822u32;
     seed_pilot(&ctx, cid as i64, 98_000_001);
@@ -348,7 +348,7 @@ async fn test_quasar_career_goals() {
 #[tokio::test]
 async fn test_quasar_cosmetic_catalog() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let cid = 90_000_823u32;
     seed_pilot(&ctx, cid as i64, 98_000_001);

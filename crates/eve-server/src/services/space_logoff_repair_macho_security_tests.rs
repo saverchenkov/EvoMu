@@ -6,10 +6,7 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_sde_registry, make_fighter_type,
 };
-use eve_db::{
-    service_roles, InventoryFlag, IskCents, PersistedCombatHp, SafeLogoffEntry,
-    UpwellStructureRecord,
-};
+use eve_db::{service_roles, InventoryFlag, SafeLogoffEntry};
 use eve_destiny::{Ball, CombatState, DVec3, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -265,131 +262,6 @@ async fn r7_tb_02_disconnect_emergency_warp_and_reconcile_respect_bubbles_and_ta
         scrammed_null_disc.emergency_warp_dest.is_none(),
         "Interdiction nullifier must NOT bypass targeted warp scrambler on disconnect"
     );
-}
-
-#[tokio::test]
-async fn r7_tb_04_repair_in_space_blocked_and_station_repair_charges_isk_and_clears_ship_combat_hp() {
-    let (ctx, mut sess, char_id, ship_id, sys_id) = make_r7_space_ctx_and_session();
-    let station_id = 60_003_760_i64;
-    let kw = HashMap::new();
-
-    // Seed combat damage in ship_combat_hp + live ballpark (with 0.0 dynamic_attributes) while in space
-    let initial_isk = 5_000_000_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(c) = snap.characters.get_mut(&char_id) {
-            c.balance = IskCents::from_isk(initial_isk);
-            c.station_id = None;
-            c.structure_id = None;
-        }
-        snap.sp6_lifecycle.ship_combat_hp.insert(
-            ship_id,
-            PersistedCombatHp {
-                shield_hp: 50.0,
-                armor_hp: 50.0,
-                hull_hp: 50.0,
-            },
-        );
-    });
-    sess.station_id = None;
-    sess.structure_id = None;
-
-    let repair_kw = std::collections::HashMap::new();
-    // 1. Repair RPCs in untethered open space must fail
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "repairSvc",
-            None,
-            "GetRepairQuotes",
-            &[PyRep::Integer(ship_id)],
-            &repair_kw,
-            None,
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "NotInStation"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "repairSvc",
-            None,
-            "RepairItemsInStation",
-            &[PyRep::Integer(ship_id)],
-            &repair_kw,
-            None,
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "NotInStation"
-    );
-
-    // 2. Dock in NPC station -> quote & station repair must charge ISK (> 0) for ship_combat_hp damage
-    sess.station_id = Some(station_id);
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(c) = snap.characters.get_mut(&char_id) {
-            c.station_id = Some(station_id);
-        }
-        if let Some(sh) = snap.items.get_mut(&ship_id) {
-            sh.location_id = station_id;
-            sh.flag = InventoryFlag::Hangar;
-        }
-    });
-
-    let quotes = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "repairSvc",
-            None,
-            "GetRepairQuotes",
-            &[PyRep::Integer(ship_id)],
-            &repair_kw,
-            None,
-        )
-        .await
-        .unwrap();
-    let PyRep::Dict(q_map) = quotes else { panic!("expected Dict") };
-    let PyRep::List(rows) = &q_map[0].1 else { panic!("expected List") };
-    assert!(rows[0].dict_get("damage").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-    assert!(rows[0].dict_get("totalRepairCost").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-
-    let rep = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "repairSvc",
-            None,
-            "RepairItemsInStation",
-            &[PyRep::Integer(ship_id)],
-            &repair_kw,
-            None,
-        )
-        .await
-        .unwrap();
-    let paid = rep.dict_get("totalCostISK").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    assert!(paid > 0.0, "Station repair of combat-damaged ship must charge positive ISK");
-    let bal_after = ctx.db.with_snapshot(|s| s.characters[&char_id].balance);
-    assert!(bal_after < IskCents::from_isk(initial_isk));
-    ctx.db.with_snapshot(|s| {
-        assert!(
-            !s.sp6_lifecycle.ship_combat_hp.contains_key(&ship_id),
-            "ship_combat_hp must be cleared on repair so undock does not restore stale damage"
-        );
-    });
-
-    // 3. Undock after repair -> ship spawns with full HP (not overwritten by stale ship_combat_hp)
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, 1, sys_id, 0, "dock");
-    ctx.advance_secs(20);
-    let _ = crate::services::station_structure::handle(&ctx, &mut sess, "stationSvc", "Undock", &[], &kw)
-        .await
-        .unwrap()
-        .unwrap();
-    let cs_undock = ctx.systems.get_or_spawn(sys_id).get_combat_state(ship_id).await.unwrap().unwrap();
-    assert_eq!(cs_undock.shield_hp, cs_undock.max_shield_hp);
-    assert_eq!(cs_undock.armor_hp, cs_undock.max_armor_hp);
-    assert_eq!(cs_undock.structure_hp, cs_undock.max_structure_hp);
-    let _ = UpwellStructureRecord::default();
 }
 
 #[test]

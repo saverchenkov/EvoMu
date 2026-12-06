@@ -140,7 +140,7 @@ fn drain_notices(rx: &mut Receiver<EvePublicNotice>) -> Vec<EvePublicNotice> {
 #[tokio::test]
 async fn test_authentic_career_goals_and_milestones() {
     // DATA GAP: Individual AIR Career Program goal UUIDs, targets, and rewards are server-authored and not shipped in V24 client FSD.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 41_001, 90_000_010, 98_000_001);
 
@@ -318,7 +318,7 @@ async fn test_authentic_campaign_definitions() {
         "quasar:eveProto/generated/eve_public/campaign/contributionmethod/definition/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 41_002, 90_000_011, 98_000_001);
 
@@ -357,7 +357,7 @@ async fn test_authentic_campaign_definitions() {
 async fn test_authentic_achievements_and_cdn_metadata() {
     // DATA GAP: Achievement showcase scores and milestone reward amounts are server-authored CDN Checkpoint data in V24 and not present in res:/staticdata/achievements.static (categories 1..=5 are DERIVED buckets for category reset isolation).
 
-    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 41_003, 90_000_012, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("open QuasarDescriptorRegistry");

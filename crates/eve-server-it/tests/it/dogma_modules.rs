@@ -82,7 +82,7 @@ fn grant_all_required_skills_for_type(ctx: &ServerContext, char_id: i64, type_id
 async fn test_phase_4_dg2_fit_validation_and_rigs() {
     // parity: plan:DG-2, feat:fitting.fit-module, feat:fitting.unfit-module, feat:fitting.fit-rig, feat:fitting.fit-subsystems, feat:fitting.max-group-fitted, feat:fitting.max-type-fitted, notify:OnModuleFitted, notify:OnModuleUnfitted, notify:OnModuleAttributeChanges, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:fitting.fit-module", "feat:fitting.unfit-module", "feat:fitting.fit-rig", "feat:fitting.fit-subsystems", "feat:fitting.max-group-fitted", "feat:fitting.max-type-fitted", "notify:OnModuleFitted", "notify:OnModuleUnfitted", "notify:OnModuleAttributeChanges"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4001);
@@ -846,7 +846,7 @@ async fn test_phase_4_dg2_fit_validation_and_rigs() {
 async fn test_phase_4_dg3_online_offline_and_persistence() {
     // parity: plan:DG-3, feat:fitting.online-offline, rpc:dogmaIM.SetModuleOnline, rpc:dogmaIM.TakeModuleOffline, notify:OnModuleOnlineChange, notify:OnModuleAttributeChanges, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["plan:DG-3", "feat:fitting.online-offline", "rpc:dogmaIM.SetModuleOnline", "rpc:dogmaIM.TakeModuleOffline", "notify:OnModuleOnlineChange", "notify:OnModuleAttributeChanges"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4002);
@@ -1008,7 +1008,7 @@ async fn test_phase_4_dg3_online_offline_and_persistence() {
 async fn test_phase_4_dg5_targeting_lock_and_break() {
     // parity: plan:DG-5, feat:dogma.targeting-lock, feat:dogma.targeting-break, notify:OnTarget, notify:OnTargets, notify:OnTargetClear, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:dogma.targeting-lock", "feat:dogma.targeting-break", "notify:OnTarget", "notify:OnTargets", "notify:OnTargetClear"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4003);
@@ -1260,7 +1260,7 @@ async fn test_phase_4_dg5_targeting_lock_and_break() {
 async fn test_phase_4_modifier_engine_stacking_penalty_and_skills() {
     // parity: feat:dogma.modifier-engine, feat:fitting.stacking-penalty, feat:modules.nanofiber-overdrive, feat:skills.skill-bonus-application, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:dogma.modifier-engine", "feat:fitting.stacking-penalty", "feat:modules.nanofiber-overdrive", "feat:skills.skill-bonus-application"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4006);
@@ -1392,7 +1392,7 @@ fn assert_rig_trashed_item_change(notes: &[(String, Vec<PyRep>)], item_id: i64, 
 
 #[tokio::test]
 async fn test_r2_track2_dogma_fitting_overload_targeters_and_weapons() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4099);
@@ -1591,7 +1591,7 @@ async fn test_r2_track2_dogma_fitting_overload_targeters_and_weapons() {
 
 #[tokio::test]
 async fn test_batch_d_surface_targeting_and_online_cpu_pg_undock_effects() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4199);
@@ -1824,7 +1824,7 @@ async fn test_batch_d_surface_targeting_and_online_cpu_pg_undock_effects() {
 
 #[tokio::test]
 async fn test_batch_h_inventory_item_change_cpu_pg_and_online_in_space() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4199);
@@ -2100,7 +2100,7 @@ async fn test_batch_h_inventory_item_change_cpu_pg_and_online_in_space() {
 
 #[tokio::test]
 async fn test_gh963_shield_booster_cycle_end_and_offline_never_flush_location_profile() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4263);
@@ -2440,7 +2440,7 @@ async fn issue_1073_set_module_online_in_space_does_not_orphan_def_effect() {
     use eve_testkit::client_harness::ClientWireFrameKind;
     use eve_testkit::shadow_client::ShadowClient;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(1073);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();

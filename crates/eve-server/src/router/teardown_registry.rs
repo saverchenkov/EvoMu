@@ -32,9 +32,8 @@ pub enum TeardownHookId {
 }
 
 impl TeardownHookId {
-    pub const CORE: [Self; 7] = [
+    pub const CORE: [Self; 6] = [
         Self::DeactivateShipModulesOnLeaveSpace,
-        Self::CancelOpenTradesForCharacter,
         Self::CollectActiveSystemWideEffectsInSystem,
         Self::EmitSystemWideEffectStopForCharacter,
         Self::ClearShipCloakActivated,
@@ -217,6 +216,8 @@ pub struct TeardownHookTable {
 }
 
 impl TeardownHookTable {
+    fn noop_cancel_open_trades_for_character(_ctx: &ServerContext, _char_id: i64) {}
+
     fn noop_notify_watchlist_presence(_ctx: &ServerContext, _char_id: i64, _online: bool) {}
 
     fn noop_on_character_logout(_ctx: &ServerContext, _char_id: i64) {}
@@ -397,10 +398,9 @@ impl TeardownHookTable {
                 TeardownHookId::DeactivateShipModulesOnLeaveSpace,
             ));
         };
-        let Some(cancel_open_trades_for_character) = cancel_trades else {
-            return Err(TeardownHookTableError::Missing(
-                TeardownHookId::CancelOpenTradesForCharacter,
-            ));
+        let cancel_open_trades_for_character = match cancel_trades {
+            Some(f) => f,
+            None => Self::noop_cancel_open_trades_for_character,
         };
         let Some(collect_active_system_wide_effects_in_system) = collect_effects else {
             return Err(TeardownHookTableError::Missing(

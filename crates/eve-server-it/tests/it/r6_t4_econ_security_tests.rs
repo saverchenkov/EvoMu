@@ -18,7 +18,7 @@ const THE_FORGE: u32 = 10_000_002;
 
 fn test_ctx() -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_repository(db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn ensure_test_char(
@@ -100,7 +100,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
 
     // #406: Public ItemExchange refunds 1% creation deposit on AcceptContract
     let issuer_bal_start = ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance);
-    let ie_create = eve_server::services::contracts_service::handle(
+    let ie_create = eve_server_economy::services::contracts_service::handle(
         &ctx, &mut issuer_sess, "contractProxy", "CreateContract",
         &[PyRep::keyval([
             ("contractType", PyRep::String("ItemExchange".into())),
@@ -127,7 +127,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
             .unwrap_or(10_000.0)
     });
     let expected_fee_isk = 10_000.0_f64;
-    eve_server::services::contracts_service::handle(
+    eve_server_economy::services::contracts_service::handle(
         &ctx, &mut hauler_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(ie_cid)], &kw,
     ).unwrap().unwrap();
     let (issuer_bal_after_ie, deposit_remaining) = ctx.db.with_snapshot(|s| {
@@ -144,7 +144,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
     assert_eq!(issuer_bal_after_ie, expected_after_ie);
 
     // #405: Corporate courier AcceptContract -> CompleteContract credits corp division 1 + syncs master_wallet
-    let c1_create = eve_server::services::contracts_service::handle(
+    let c1_create = eve_server_economy::services::contracts_service::handle(
         &ctx, &mut issuer_sess, "contractProxy", "CreateContract",
         &[PyRep::keyval([
             ("contractType", PyRep::String("Courier".into())),
@@ -163,7 +163,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
         PyRep::List(ref ids) => ids.first().and_then(PyRep::as_i64).unwrap(),
         _ => c1_create.dict_get("contractID").and_then(PyRep::as_i64).unwrap(),
     };
-    eve_server::services::contracts_service::handle(
+    eve_server_economy::services::contracts_service::handle(
         &ctx, &mut hauler_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(cid_1), PyRep::Bool(true)], &kw,
     ).unwrap().unwrap();
     let (corp_after_accept, wrap_owner_1) = ctx.db.with_snapshot(|s| {
@@ -173,7 +173,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
     assert_eq!(corp_after_accept, IskCents::from_isk(1_500_000));
     assert_eq!(wrap_owner_1, hauler_corp);
 
-    eve_server::services::contracts_service::handle(
+    eve_server_economy::services::contracts_service::handle(
         &ctx, &mut hauler_sess, "contractProxy", "CompleteContract", &[PyRep::Integer(cid_1)], &kw,
     ).unwrap().unwrap();
     ctx.db.with_snapshot(|s| {
@@ -184,7 +184,7 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
     });
 
     // #405: BreakPlasticWrap & FailContract support corporate acceptor
-    let c2_create = eve_server::services::contracts_service::handle(
+    let c2_create = eve_server_economy::services::contracts_service::handle(
         &ctx, &mut issuer_sess, "contractProxy", "CreateContract",
         &[PyRep::keyval([
             ("contractType", PyRep::String("Courier".into())),
@@ -203,11 +203,11 @@ fn test_405_and_406_contracts_corp_courier_and_public_deposit_refund() {
         PyRep::List(ref ids) => ids.first().and_then(PyRep::as_i64).unwrap(),
         _ => c2_create.dict_get("contractID").and_then(PyRep::as_i64).unwrap(),
     };
-    eve_server::services::contracts_service::handle(
+    eve_server_economy::services::contracts_service::handle(
         &ctx, &mut hauler_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(cid_2), PyRep::Bool(true)], &kw,
     ).unwrap().unwrap();
     let wrap_2 = ctx.db.with_snapshot(|s| s.items[&courier_item_2].location_id);
-    let break_res = eve_server::services::contracts_service::handle(
+    let break_res = eve_server_economy::services::contracts_service::handle(
         &ctx, &mut hauler_sess, "contractProxy", "BreakPlasticWrap", &[PyRep::Integer(wrap_2)], &kw,
     ).unwrap().unwrap();
     assert_eq!(break_res.dict_get("status"), Some(&PyRep::String("Failed".into())));
@@ -242,15 +242,15 @@ fn test_407_wallet_give_cash_and_bill_payments_sync_corp_div1_and_enforce_debtor
             s.corporations.insert(cid, corp);
         }
     });
-    let bill_hijack = eve_server::services::wallet_serverops::create_bill(&ctx, 1, char_b, corp_creditor, 200_000.0, 2_000_000_000, 0.0, 0, 0);
-    let bill_own = eve_server::services::wallet_serverops::create_bill(&ctx, 1, char_a, corp_creditor, 250_000.0, 2_000_000_000, 0.0, 0, 0);
-    let bill_corp = eve_server::services::wallet_serverops::create_bill(&ctx, 2, corp_debtor, corp_creditor, 300_000.0, 2_000_000_000, 0.0, 0, 0);
+    let bill_hijack = eve_server_economy::services::wallet_serverops::create_bill(&ctx, 1, char_b, corp_creditor, 200_000.0, 2_000_000_000, 0.0, 0, 0);
+    let bill_own = eve_server_economy::services::wallet_serverops::create_bill(&ctx, 1, char_a, corp_creditor, 250_000.0, 2_000_000_000, 0.0, 0, 0);
+    let bill_corp = eve_server_economy::services::wallet_serverops::create_bill(&ctx, 2, corp_debtor, corp_creditor, 300_000.0, 2_000_000_000, 0.0, 0, 0);
 
     let mut sess_a = make_session(201, char_a, corp_debtor, JITA_STATION, corp_roles::ROLE_ACCOUNTANT);
     let kw = HashMap::new();
 
     // GiveCash credits corporate recipient's Division 1 + master_wallet
-    eve_server::services::wallet_serverops::handle(
+    eve_server_economy::services::wallet_serverops::handle(
         &ctx, &mut sess_a, "account", "GiveCash",
         &[PyRep::Integer(corp_creditor), PyRep::Real(100_000.0), PyRep::String("grant".into())], &kw,
     ).unwrap().unwrap();
@@ -261,17 +261,17 @@ fn test_407_wallet_give_cash_and_bill_payments_sync_corp_div1_and_enforce_debtor
     });
 
     // CharPayBill rejects paying another pilot's bill
-    let hijack = eve_server::services::wallet_serverops::handle(
+    let hijack = eve_server_economy::services::wallet_serverops::handle(
         &ctx, &mut sess_a, "billMgr", "CharPayBill", &[PyRep::Integer(bill_hijack)], &kw,
     ).unwrap().unwrap_err();
     assert_eq!(hijack.code, "AccessDenied");
 
     // CharPayBill succeeds for own bill and updates corporate creditor Division 1
-    eve_server::services::wallet_serverops::handle(
+    eve_server_economy::services::wallet_serverops::handle(
         &ctx, &mut sess_a, "billMgr", "CharPayBill", &[PyRep::Integer(bill_own)], &kw,
     ).unwrap().unwrap();
     // PayCorporationBill updates corporate debtor & creditor Division 1 + master_wallet
-    eve_server::services::wallet_serverops::handle(
+    eve_server_economy::services::wallet_serverops::handle(
         &ctx, &mut sess_a, "billMgr", "PayCorporationBill", &[PyRep::Integer(bill_corp)], &kw,
     ).unwrap().unwrap();
     ctx.db.with_snapshot(|s| {
@@ -303,7 +303,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
     let kw = HashMap::new();
 
     // Buy order (duration=1) cannot bypass Visibility skill range check with range=32767
-    let vis_err = eve_server::services::market_trading::handle(
+    let vis_err = eve_server_economy::services::market_trading::handle(
         &ctx, &mut buyer_sess, "marketProxy", "PlaceBuyOrder",
         &[PyRep::Integer(JITA_STATION), PyRep::Integer(34), PyRep::Real(1_000.0), PyRep::Integer(10), PyRep::Integer(32_767), PyRep::Integer(1), PyRep::Integer(1)],
         &kw,
@@ -311,7 +311,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
     assert_eq!(vis_err.code, "InvalidState");
 
     // BuyMultipleItems enforces Visibility skill for solar-system range (0) and Procurement for remote station
-    let bmulti_vis = eve_server::services::market_trading::handle(
+    let bmulti_vis = eve_server_economy::services::market_trading::handle(
         &ctx, &mut buyer_sess, "marketProxy", "BuyMultipleItems",
         &[PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(5)), ("orderRange", PyRep::Integer(0))])])],
         &kw,
@@ -325,7 +325,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
         .find(|st| st.region_id == THE_FORGE && st.station_id != JITA_STATION)
         .map(|st| st.station_id)
         .unwrap_or(60_003_761);
-    let bmulti_proc = eve_server::services::market_trading::handle(
+    let bmulti_proc = eve_server_economy::services::market_trading::handle(
         &ctx, &mut buyer_sess, "marketProxy", "BuyMultipleItems",
         &[PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(5)), ("stationID", PyRep::Integer(remote_station))])])],
         &kw,
@@ -335,7 +335,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
     // Partial immediate fill (60 immediate @ 1,000 ISK + 40 resting @ 1,000 ISK):
     // broker fee is charged ONLY on the resting 40,000 ISK (= 1,200.0 ISK at 3%),
     // NOT on all 100,000 ISK including immediately-filled units (= 3,000.0 ISK).
-    let partial = eve_server::services::market_trading::handle(
+    let partial = eve_server_economy::services::market_trading::handle(
         &ctx, &mut buyer_sess, "marketProxy", "PlaceBuyOrder",
         &[PyRep::Integer(JITA_STATION), PyRep::Integer(34), PyRep::Real(1_000.0), PyRep::Integer(100), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90)],
         &kw,
@@ -430,7 +430,7 @@ fn test_409_invention_install_job_enforces_exact_sde_datacores_and_input_contain
     ]);
 
     // Bypass attempt with substitute datacores 20424/20172 must fail
-    let err = eve_server::services::industry_pi::industry_jobs::handle_industry_jobs(
+    let err = eve_server_economy::services::industry_pi::industry_jobs::handle_industry_jobs(
         &ctx, &mut sess, "industryManager", "InstallJob", std::slice::from_ref(&job_req), &kw,
     ).unwrap().unwrap_err();
     assert_eq!(err.code, "RamNeedMoreForJob");
@@ -441,7 +441,7 @@ fn test_409_invention_install_job_enforces_exact_sde_datacores_and_input_contain
             s.items.insert(700_450 + idx as i64, InventoryItemRecord { item_id: 700_450 + idx as i64, type_id: m.type_id, owner_id: char_id, location_id: wrong_cont_id, flag: InventoryFlag::Hangar, quantity: m.quantity as i32, version: 1, ..Default::default() });
         }
     });
-    let err_wrong_loc = eve_server::services::industry_pi::industry_jobs::handle_industry_jobs(
+    let err_wrong_loc = eve_server_economy::services::industry_pi::industry_jobs::handle_industry_jobs(
         &ctx, &mut sess, "industryManager", "InstallJob", std::slice::from_ref(&job_req), &kw,
     ).unwrap().unwrap_err();
     assert_eq!(err_wrong_loc.code, "RamNeedMoreForJob");
@@ -454,7 +454,7 @@ fn test_409_invention_install_job_enforces_exact_sde_datacores_and_input_contain
             }
         }
     });
-    let ok = eve_server::services::industry_pi::industry_jobs::handle_industry_jobs(
+    let ok = eve_server_economy::services::industry_pi::industry_jobs::handle_industry_jobs(
         &ctx, &mut sess, "industryManager", "InstallJob", std::slice::from_ref(&job_req), &kw,
     ).unwrap().unwrap();
     assert!(ok.dict_get("jobID").is_some());

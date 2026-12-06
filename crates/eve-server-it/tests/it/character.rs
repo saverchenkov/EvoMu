@@ -12,7 +12,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_phase_0_s4_split_shared_handlers_and_jump_clones() {
     // parity: plan:S-4, rpc:charUnboundMgr.GetCharacterInfo, rpc:charUnboundMgr.SelectCharacterID, rpc:jumpCloneSvc.CloneJump, rpc:jumpCloneSvc.GetCloneState, rpc:jumpCloneSvc.GetPriceForClone, rpc:jumpCloneSvc.GetStationCloneState, rpc:jumpCloneSvc.InstallCloneInStation, rpc:jumpCloneSvc.InstallCloneInStructure, rpc:loginRewardFacilities.get_my_clone_grade, rpc:machoNet.GetServiceInfo, rpc:standingMgr.GetCharStandings, rpc:standingMgr.GetStandingTransactions, rpc:subscriptionMgr.GetCloneGrade
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(904);
@@ -378,7 +378,7 @@ async fn test_p1_p2_wire_row_encoders_and_service_crowsets() {
     // parity: plan:P-1, plan:P-2, feat:serverops.packed-rows, rpc:charUnboundMgr.SelectCharacterID, rpc:invbroker.GetContainerContents, rpc:invbroker.GetItemDescriptor, rpc:marketProxy.GetOrders, rpc:marketProxy.GetStationAsks
     use eve_proto::{marshal, DBRowDescriptor};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
@@ -566,7 +566,7 @@ async fn test_r50_p1_1_container_contents_ownership_and_range_enforcement() {
     use eve_destiny::{Ball, MovementMode};
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(981);
     let kw = HashMap::new();
@@ -829,7 +829,7 @@ async fn test_p3_p4_p5_object_cache_config_service_and_notifications() {
     use eve_proto::{marshal, DBRowDescriptor};
     use eve_server::router::NotificationTarget;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(982);
     let kw = HashMap::new();

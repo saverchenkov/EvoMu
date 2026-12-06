@@ -63,7 +63,7 @@ async fn login_pilot_char(
 // parity: rpc:machoNet.GetCachedObject
 // parity: rpc:machoNet.NoBlock
 async fn test_xmpp_chat_mgr_and_macho_net() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = login_pilot_char(&ctx, 1001, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = login_pilot_char(&ctx, 1002, "other", "other-secret", PILOT_2).await;
@@ -279,7 +279,7 @@ async fn test_xmpp_chat_mgr_and_macho_net() {
 // parity: rpc:machoNet.GetClusterGameStatisticsForClient
 // parity: rpc:machoNet.SetGlobalConfigValue
 async fn test_facility_manager_and_macho_stats() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = login_pilot_char(&ctx, 2001, "demo", "demo-secret", PILOT_1).await;
 

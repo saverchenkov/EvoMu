@@ -124,7 +124,7 @@ const HIT: DamageVector = DamageVector {
 async fn test_upwell_tether_invulnerability_repair_and_breaks() {
     // parity: feat:navigation.tether, feat:navigation.tether-break, rpc:structureCynoBeaconMgr.CmdJumpToStructureBeacon
     eve_testkit::attest(&["feat:navigation.tether", "feat:navigation.tether-break"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 7101).await;
     let handle = ctx.systems.get_or_spawn(JITA);
@@ -287,7 +287,7 @@ async fn test_jump_drive_range_fuel_fatigue_and_highsec_restriction() {
         "rpc:jumpTimers.GetTimers",
         "notify:OnJumpTimersUpdated",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, _beyonce, ship_id) = login_and_undock(&ctx, 7104).await;
     let corp = sess.corporation_id.unwrap();
@@ -463,7 +463,7 @@ async fn gate_jump(ctx: &ServerContext, sess: &mut SessionState, beyonce: u64, g
 async fn test_zarzakh_entry_gate_lock() {
     // Not tagged: the Emanation Lock notices (`OnEmanationGateLockRemoved`, gate-lock details) are not
     // implemented, so `feat:navigation.zarzakh-gate-lock` stays open.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, _beyonce, ship_id) = login_and_undock(&ctx, 7106).await;
     let turnur = 30_002_086u32;

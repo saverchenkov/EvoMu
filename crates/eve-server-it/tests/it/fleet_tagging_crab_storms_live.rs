@@ -115,7 +115,7 @@ async fn lock_target(
 async fn test_live_fleet_target_tagging() {
     eve_testkit::attest(&["feat:fleet.target-tagging"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Boss in Archon, Wingman in Vexor in HIGHSEC
@@ -311,7 +311,7 @@ async fn test_live_fleet_target_tagging() {
 #[tokio::test]
 async fn test_live_crab_beacon_activation_interference_and_metaliminal_storms() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut cap_pilot = common::gm_pilot_in_space(&ctx, 301, 94_100_001, ARCHON, NULLSEC).await;

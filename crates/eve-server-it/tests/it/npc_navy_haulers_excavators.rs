@@ -23,7 +23,7 @@ const JITA_SYS: u32 = 30_000_142;
 
 #[tokio::test]
 async fn test_navy_npc_faction_standing_response_and_ewar_scaling() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let jita_stn = 60_003_760;
@@ -148,7 +148,7 @@ async fn test_hauler_convoy_trade_routes_warp_gates_and_loot() {
     // parity: feat:npc.npc-hauler
     eve_testkit::attest(&["feat:npc.npc-hauler"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Hauler Convoy spawning and trade route computation:
@@ -284,7 +284,7 @@ async fn test_hauler_convoy_trade_routes_warp_gates_and_loot() {
 #[tokio::test]
 async fn test_excavator_drones_rorqual_bay_speed_and_yield_scaling() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001i64;

@@ -185,7 +185,7 @@ pub(crate) fn in_memory_ctx() -> ServerContext {
     repo.with_mut_snapshot(|snap| {
         snap.markets_seeded = true;
     });
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }

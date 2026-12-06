@@ -232,7 +232,7 @@ async fn serve_harness_bridge_client(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_t6_client_harness_run_journeys_two_clients_and_log_hygiene() {
     // Task T-6: Real-client & dual-client bridge journey harness (`tools/client-harness/run_journeys`).
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     {
         let mut flags = ctx
             .feature_flags
@@ -513,7 +513,7 @@ async fn test_z1_to_z8_real_client_session_diff_and_journey_contract() {
         );
     }
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.seed_demo_world_fixtures();
     let mut sess = SessionState::new(70_002);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -542,7 +542,7 @@ async fn test_z1_to_z8_real_client_session_diff_and_journey_contract() {
 
 #[tokio::test]
 async fn test_c_drain_pending_frames_emits_session_change_detaches_space_and_updates_shadow() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let sess = SessionState::new(70_099);
     let mut harness = crate::common::wrap_wire_harness(&ctx, sess);
@@ -677,7 +677,7 @@ async fn test_client_harness_enforces_read_only_no_commit_contract_live_wire() {
         ),
     ];
 
-    let mut server = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let mut server = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     server.rpc_registry = Arc::new(RpcRegistry::from_slices(&[TEST_SLICE]));
     let ctx = Arc::new(server);
     crate::common::pin_clock(&ctx);
@@ -846,7 +846,7 @@ fn decode_wire_user_error_key(wire_body: &PyRep) -> String {
 
 #[tokio::test]
 async fn test_fault_policy_wire_delivery_dogma_load_ammo_and_beyonce_warp_in_warp() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.seed_demo_world_fixtures();
     crate::common::pin_clock(&ctx);
     let mut pilot =
@@ -949,7 +949,7 @@ async fn test_unmapped_custom_info_fallback_wire_telemetry_and_harness_gate() {
         RpcDispatchHandler::Sync(test_unmapped_handler),
     )];
 
-    let mut server = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let mut server = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     server.rpc_registry = Arc::new(RpcRegistry::from_slices(&[TEST_UNMAPPED_SLICE]));
     let ctx = Arc::new(server);
     crate::common::pin_clock(&ctx);

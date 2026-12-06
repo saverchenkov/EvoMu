@@ -85,7 +85,7 @@ async fn upgrade_to_omega_via_nes(ctx: &ServerContext, sess: &mut SessionState, 
 async fn test_starter_skills_all_empires_and_validation() {
     // parity: feat:character.starter-skills, rpc:charUnboundMgr.CreateCharacterWithDoll
     eve_testkit::attest(&["feat:character.starter-skills"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Verify all 4 EVE empire lineages receive exact SDE racial starter skills, school corps, and rookie corvettes:
@@ -174,7 +174,7 @@ async fn test_starter_skills_all_empires_and_validation() {
 async fn test_skillbook_market_buy_inject_and_remote_purchase() {
     // parity: feat:skills.inject-skillbook, feat:skills.direct-purchase-inject
     eve_testkit::attest(&["feat:skills.inject-skillbook", "feat:skills.direct-purchase-inject"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     eve_server::world_seeder::seed_dual_anchor_markets(&ctx.db, &ctx.sde);
 
@@ -272,7 +272,7 @@ async fn test_skill_injectors_large_small_alpha_and_nondiminishing() {
         "feat:skills.alpha-injector",
         "feat:skills.nondiminishing-injector",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // --- Part A: Daily Alpha Injector (`46375`, 50,000 SP, Alpha-only, 1 per 24h) ---

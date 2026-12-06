@@ -135,7 +135,7 @@ async fn quasar_daily_goals_lifecycle_and_rewards() {
     ]);
 
     let reg = eve_proto::quasar::QuasarDescriptorRegistry::open_default().expect("descriptor registry");
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = crate::common::gateway_session(&ctx, 10_001, 90_000_001, Some(98_000_001), true);
     let empty_kw = HashMap::new();
@@ -373,7 +373,7 @@ async fn quasar_career_goals_paths_and_milestones() {
     ]);
 
     let reg = eve_proto::quasar::QuasarDescriptorRegistry::open_default().expect("descriptor registry");
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     // Start on Day 0 (day_bucket 20832, even: MineOre active) so step 6 mines on Day 0 before step 7 advances +86_400s to Day 1 (odd: ManufactureItem active).
     let mut sess = crate::common::gateway_session(&ctx, 10_002, 90_000_001, Some(98_000_001), true);
@@ -629,7 +629,7 @@ async fn quasar_skills_plans_extractors_and_implants() {
         "quasar:eveProto/generated/eve_public/corporation/skill/plan/plan_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = crate::common::gateway_session(&ctx, 10_004, 90_000_001, Some(98_000_001), true);
 

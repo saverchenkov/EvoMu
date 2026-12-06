@@ -33,7 +33,7 @@ fn ctx_with_real_sde() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx

@@ -82,11 +82,11 @@ mod social_corp_fleet_extra_unit_tests;
 pub use eve_server::services::{
     account_services, agents_missions, air_npe_nodegraph_runner, auth_cache,
     campaigns_and_milestones, char_selection, client_login, cluster_macho_misc_services,
-    combat_crimewatch, config_service, contracts_service, crate_loot_service, domain_err_to_rpc,
+    combat_crimewatch, config_service, crate_loot_service, domain_err_to_rpc,
     fitting_containers_ships, fleet_social_scanning, fw_enlistment, fw_gameplay, fw_services,
-    implant_plugging, industry_pi, insurgency_complex_ops, insurgency_services, inventory_bound,
+    implant_plugging, insurgency_complex_ops, insurgency_services, inventory_bound,
     inventory_fitting, inventory_fitting_rpc, jump_clone_names, lookup_svc, map_service,
-    market_contracts, market_trading, mobile_deployables, mobile_deployables_ext,
+    mobile_deployables, mobile_deployables_ext,
     nav_warp_interdiction, notify_emitters_channel_events, notify_emitters_character_services,
     notify_emitters_combat_ess_progression, notify_emitters_fleet_combat,
     notify_emitters_operations_nodegraph, notify_emitters_seasons_tactical,
@@ -98,8 +98,15 @@ pub use eve_server::services::{
     quasar_social_chat, quasar_social_corp, quasar_sov_services, season_manager, serverops_cluster,
     social_corp_projects, sov_gameplay, sov_services, space_destiny, space_nav_movement_guard,
     station_structure, structure_acl_defense_rules, structure_control_ops,
-    structure_profile_services, tactical_modules, tourney_service, wallet_ledger, wallet_serverops,
-    wallet_services_ext, wormhole_lifecycle_ops, wormhole_pve_seeding,
+    structure_profile_services, tactical_modules, tourney_service, wormhole_lifecycle_ops,
+    wormhole_pve_seeding,
+};
+
+// Explicit re-exports of moved `eve-server-economy` services called by `social` modules.
+#[allow(unused_imports)]
+pub use eve_server_economy::services::{
+    contracts_service, industry_pi, lp_store, market_contracts, market_trading, wallet_ledger,
+    wallet_serverops, wallet_services_ext,
 };
 
 #[cfg(any(test, feature = "testkit"))]

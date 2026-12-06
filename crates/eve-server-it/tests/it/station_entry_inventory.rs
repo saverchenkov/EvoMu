@@ -35,7 +35,7 @@ fn bound_id_of(rep: &PyRep) -> u64 {
 
 #[tokio::test]
 async fn bound_invbroker_hands_out_ship_character_and_hangar_inventories() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_201);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();
@@ -162,7 +162,7 @@ async fn bound_invbroker_hands_out_ship_character_and_hangar_inventories() {
 
 #[tokio::test]
 async fn native_client_gets_a_substruct_object_reference_from_get_inventory_from_id() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_202);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();
@@ -207,7 +207,7 @@ fn dbrow_col(row: &PyRep, name: &str) -> PyRep {
 
 #[tokio::test]
 async fn station_ui_bootstrap_shapes_match_the_v24_client() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_203);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();
@@ -314,7 +314,7 @@ async fn station_ui_bootstrap_shapes_match_the_v24_client() {
 #[tokio::test]
 async fn station_entry_handlers_match_v24_client_shapes_and_effective_attributes() {
     // parity: rpc:accessGroupBookmarkMgr.GetMyActiveBookmarks, rpc:ship.GetDirtTimestamp, rpc:userSvc.GetMultiCharactersTrainingSlots, rpc:shipCosmeticsMgr.GetEnabledCosmetics, rpc:nonDiminishingInjectionMgr.GetAvailableNonDiminishingInjections, rpc:dynamicBountyMgr.GetOutputForClientSolarSystem, rpc:crimewatch.GetClientStates, rpc:monolithTaskTrackerMgr.GetCompletedAchievementsAndClientEventCount
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(9_204);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();
@@ -667,7 +667,7 @@ async fn native_client_undock_and_space_entry_delivers_set_state_and_destiny_upd
     use std::sync::Arc;
     use tokio::net::{TcpListener, TcpStream};
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind macho");
     let addr = listener.local_addr().unwrap();
     let ctx_server = Arc::clone(&ctx);
@@ -1148,7 +1148,7 @@ async fn gh_1307_1311_wire_harness_station_inv_and_remote_container_contents() {
     use eve_db::{InventoryItemRecord, UpwellStructureRecord};
     use eve_testkit::client_harness::{extract_bound_id_from_wire_rep, ContractValidationMode};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let jita_char_id = 90_000_001_i64; // "demo" / "demo-secret", docked at Jita 4-4 (60003760)

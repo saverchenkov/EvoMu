@@ -47,7 +47,7 @@ fn get_str<'a>(rep: &'a PyRep, key: &str) -> Option<&'a str> {
 #[tokio::test]
 async fn test_calendar_manager_remediation_lifecycle() {
     // parity: rpc:calendarMgr.CreateAllianceEvent, rpc:calendarMgr.CreateCorporationEvent, rpc:calendarMgr.CreatePersonalEvent, rpc:calendarMgr.DeleteEvent, rpc:calendarMgr.EditAllianceEvent, rpc:calendarMgr.EditCorporationEvent, rpc:calendarMgr.EditPersonalEvent, rpc:calendarMgr.GetResponsesForCharacter, rpc:calendarMgr.GetResponsesToEvent, rpc:calendarMgr.SendEventResponse, rpc:calendarMgr.UpdateEventParticipants
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let corp_id = 98_000_101i64;

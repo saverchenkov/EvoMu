@@ -16,7 +16,7 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::formulas::compute_pi_link_cost;
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::{
+use eve_server_economy::services::industry_pi::{
     advance_colony_simulation, simulate_planet_depletion, PiColonyNetworkState, PiLinkState,
     PiPinState, PiRouteState, MAX_DISPLAY_QUALITY,
 };
@@ -118,7 +118,7 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     // parity: feat:pi.planet-info
     // parity: feat:pi.command-center
     // parity: feat:pi.colony-limit
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -170,7 +170,7 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
         let tid = entry.dict_get("resourceTypeID").unwrap().as_i64().unwrap() as TypeId;
         let q = entry.dict_get("quality").unwrap().as_f64().unwrap();
         let expected_q = ctx.db.with_snapshot(|snap| {
-            eve_server::services::industry_pi::compute_planet_resource_quality(&ctx, snap, JITA_PLANET_ID, tid)
+            eve_server_economy::services::industry_pi::compute_planet_resource_quality(&ctx, snap, JITA_PLANET_ID, tid)
                 .expect("valid planet quality")
         });
         assert!((q - expected_q).abs() < 1e-12, "GetPlanetInfo resource quality must match compute_planet_resource_quality");
@@ -225,7 +225,7 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     // Out-of-range uncolonized scan denial (Amarr planet is > 9 ly from Jita) and colony-bypass Distant newBand cap (6)
     if let Some((amarr_planet_id, amarr_p0_tid)) = ctx.sde.solar_systems.get(&30_002_187).and_then(|s| {
         s.planet_ids.first().copied().and_then(|pid| {
-            eve_server::services::industry_pi::list_sde_planet_p0_resources(&ctx, 30_002_187, pid)
+            eve_server_economy::services::industry_pi::list_sde_planet_p0_resources(&ctx, 30_002_187, pid)
                 .first()
                 .copied()
                 .map(|tid| (pid, tid))
@@ -342,7 +342,7 @@ async fn test_pi_pins_links_routes_and_extractor_program() {
     // parity: feat:pi.links
     // parity: feat:pi.routes
     // parity: feat:pi.extractor-program
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -474,7 +474,7 @@ async fn test_pi_depletion_factory_cycles_and_storage_overflow() {
     // parity: feat:pi.pi-depletion
     // parity: feat:pi.factory-cycles
     // parity: feat:pi.storage-overflow
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -647,7 +647,7 @@ async fn test_pi_depletion_factory_cycles_and_storage_overflow() {
 
 #[tokio::test]
 async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrupting_stored() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -741,7 +741,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
     assert!(stored1 > 0, "Expected positive extracted quantity after 6h run");
 
     let (density_t1, pressure_t1, col_ts_t1) = ctx.db.with_snapshot(|snap| {
-        let dens = eve_server::services::industry_pi::compute_planet_resource_density(
+        let dens = eve_server_economy::services::industry_pi::compute_planet_resource_density(
             &ctx,
             snap,
             JITA_PLANET_ID,
@@ -750,7 +750,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
             head_lon,
         )
         .expect("valid planet density");
-        let depl = eve_server::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
+        let depl = eve_server_economy::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
         let pressure = depl
             .colony_extraction_pressure
             .get(&AQUEOUS_LIQUIDS_P0_TYPE)
@@ -795,7 +795,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
     assert_eq!(stored3, stored1);
 
     let (density_t2, pressure_t2, pressure_ts_t2, col_ts_t2, snap_stored) = ctx.db.with_snapshot(|snap| {
-        let dens = eve_server::services::industry_pi::compute_planet_resource_density(
+        let dens = eve_server_economy::services::industry_pi::compute_planet_resource_density(
             &ctx,
             snap,
             JITA_PLANET_ID,
@@ -804,7 +804,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
             head_lon,
         )
         .expect("valid planet density");
-        let depl = eve_server::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
+        let depl = eve_server_economy::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
         let pressure = depl
             .colony_extraction_pressure
             .get(&AQUEOUS_LIQUIDS_P0_TYPE)
@@ -829,7 +829,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
 
 #[tokio::test]
 async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_emptying() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -918,7 +918,7 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
     assert!(stored1 > 0);
 
     // 2. Completely fill Storage pin to exact m3 capacity so all subsequent cycles overflow (actual_deposit == 0)
-    let storage_cap = eve_server::services::industry_pi::pi_helpers::pin_storage_capacity_m3(
+    let storage_cap = eve_server_economy::services::industry_pi::pi_helpers::pin_storage_capacity_m3(
         &ctx.sde,
         STORAGE_FACILITY_TYPE,
     );
@@ -930,12 +930,12 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
         .unwrap_or(0.01);
     let max_units = (storage_cap / unit_vol).floor() as u64;
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let mut net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap, char_id, JITA_PLANET_ID, 4,
         );
         let st_pin = net.pins.iter_mut().find(|p| p.pin_id == storage_pin_id).unwrap();
         st_pin.contents.insert(AQUEOUS_LIQUIDS_P0_TYPE, max_units);
-        eve_server::services::industry_pi::pi_helpers::save_pi_network(
+        eve_server_economy::services::industry_pi::pi_helpers::save_pi_network(
             snap, char_id, JITA_PLANET_ID, &net,
         );
     });
@@ -950,7 +950,7 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
 
     let (sim_unix_full, last_ext_full) = ctx.db.with_snapshot(|snap| {
         let col = snap.planetary_colonies.get(&(char_id, JITA_PLANET_ID)).unwrap();
-        let net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap, char_id, JITA_PLANET_ID, col.command_center_level,
         );
         (net.last_simulated_unix, col.last_extracted_unix)
@@ -963,9 +963,9 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
     );
 
     // Repeating background tick at t_full_end must not churn or re-simulate an already simulated colony
-    eve_server::services::industry_pi::pi_helpers::tick_all_colonies_background(&ctx, t_full_end);
+    eve_server_economy::services::industry_pi::pi_helpers::tick_all_colonies_background(&ctx, t_full_end);
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap, char_id, JITA_PLANET_ID, 4,
         );
         assert_eq!(net.pending_login_extracted, 0);
@@ -974,11 +974,11 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
 
     // 4. Empty storage pin, advance only 10s (< 1 cycle), and verify 20 full-storage cycles are NOT retroactively minted
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let mut net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap, char_id, JITA_PLANET_ID, 4,
         );
         net.pins.iter_mut().find(|p| p.pin_id == storage_pin_id).unwrap().contents.clear();
-        eve_server::services::industry_pi::pi_helpers::save_pi_network(
+        eve_server_economy::services::industry_pi::pi_helpers::save_pi_network(
             snap, char_id, JITA_PLANET_ID, &net,
         );
     });
@@ -1024,12 +1024,12 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
 
 #[tokio::test]
 async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
-    use eve_server::services::industry_pi::{
+    use eve_server_economy::services::industry_pi::{
         compute_planet_resource_density, load_planet_depletion,
     };
     use std::sync::Arc;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -1367,7 +1367,7 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
     }
     ctx.db.save_to_sqlite(&sqlite_path).expect("save_to_sqlite");
     let repo2 = Arc::new(eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("open_sqlite"));
-    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(t_save)));
     let mut sess2 = setup_pilot(&ctx2, 7032, char_id).await;
 
@@ -1426,7 +1426,7 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
 
     // Clear physical pin contents, run 1 canonical 1,800s cycle matching preview, and verify exact equality
     ctx2.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let mut net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap,
             char_id,
             JITA_PLANET_ID,
@@ -1435,7 +1435,7 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
         for pin in &mut net.pins {
             pin.contents.clear();
         }
-        eve_server::services::industry_pi::pi_helpers::save_pi_network(
+        eve_server_economy::services::industry_pi::pi_helpers::save_pi_network(
             snap,
             char_id,
             JITA_PLANET_ID,
@@ -1475,11 +1475,11 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
 
 #[tokio::test]
 async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation() {
-    use eve_server::services::industry_pi::{
+    use eve_server_economy::services::industry_pi::{
         load_planet_depletion, planet_resource_yield_scale, save_planet_depletion,
     };
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_a = 90_000_001_i64;
@@ -1642,7 +1642,7 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
     // advance 900s (mid-cycle), have idle Pilot B call GetColony, and invoke Flush on Pilot A.
     // Neither Pilot B's GetColony nor Flush may decay colony_extraction_pressure mid-cycle, and Flush must scale yield by 0.60.
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let mut net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap,
             char_a,
             JITA_PLANET_ID,
@@ -1651,7 +1651,7 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
         for pin in &mut net.pins {
             pin.contents.clear();
         }
-        eve_server::services::industry_pi::pi_helpers::save_pi_network(
+        eve_server_economy::services::industry_pi::pi_helpers::save_pi_network(
             snap,
             char_a,
             JITA_PLANET_ID,
@@ -1739,7 +1739,7 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
     ctx.advance_secs(300);
     let now_combined = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::pi_helpers::load_pi_network(
+        let mut net = eve_server_economy::services::industry_pi::pi_helpers::load_pi_network(
             snap,
             char_a,
             JITA_PLANET_ID,
@@ -1748,7 +1748,7 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
         for pin in &mut net.pins {
             pin.contents.clear();
         }
-        eve_server::services::industry_pi::pi_helpers::save_pi_network(
+        eve_server_economy::services::industry_pi::pi_helpers::save_pi_network(
             snap,
             char_a,
             JITA_PLANET_ID,
@@ -1879,7 +1879,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
         "feat:pi.schematic-input-output-routing",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     assert!(
         ctx.sde.planet_schematics.len() > 60,
@@ -2044,7 +2044,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
     // Seed inputs into Storage without routes -> 0 factory cycles must execute
     ctx.db.with_mut_snapshot(|snap| {
         let mut net =
-            eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 5);
+            eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 5);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == store_id) {
             pin.contents.insert(2268, 6_000);
             pin.contents.insert(3645, 80);
@@ -2053,7 +2053,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
                 pin.contents.insert(in_tid, in_qty * 2);
             }
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
         if let Some(col) = snap.planetary_colonies.get_mut(&(char_id, JITA_PLANET_ID)) {
             col.last_extracted_unix = ctx.now_unix();
         }
@@ -2137,7 +2137,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
 #[tokio::test]
 async fn test_wallet_evermarks_sde_paragon_catalog_and_redemption() {
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;

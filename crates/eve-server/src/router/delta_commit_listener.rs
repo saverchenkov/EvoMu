@@ -1388,7 +1388,7 @@ pub fn is_industry_monitor_covered(
     ledger.is_monitor_covered(scope_id, monitor_id, tids)
 }
 
-pub(crate) fn clear_covered_monitors_for_char(ctx: &ServerContext, char_id: i64) {
+pub fn clear_covered_monitors_for_char(ctx: &ServerContext, char_id: i64) {
     let Some(bridge) = lookup_commit_bridge(ctx) else {
         return;
     };
@@ -1396,7 +1396,7 @@ pub(crate) fn clear_covered_monitors_for_char(ctx: &ServerContext, char_id: i64)
     ledger.clear_monitors_for_chars(&[char_id]);
 }
 
-pub(crate) fn clear_covered_monitor_by_id(ctx: &ServerContext, monitor_id: i64) {
+pub fn clear_covered_monitor_by_id(ctx: &ServerContext, monitor_id: i64) {
     let Some(bridge) = lookup_commit_bridge(ctx) else {
         return;
     };

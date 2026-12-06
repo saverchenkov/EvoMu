@@ -85,7 +85,7 @@ async fn test_feat_account_multi_char_training() {
     // parity: feat:account.multi-char-training
     eve_testkit::attest(&["feat:account.multi-char-training"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 60_001, "demo", "demo-secret", PILOT_1).await;
     let uid = sess.user_id.expect("user_id");
@@ -253,7 +253,7 @@ async fn test_feat_account_character_resculpt() {
     // parity: feat:account.character-resculpt
     eve_testkit::attest(&["feat:account.character-resculpt"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 60_002, "demo", "demo-secret", PILOT_1).await;
     let uid = sess.user_id.expect("user_id");
@@ -390,7 +390,7 @@ async fn test_feat_account_banned_words() {
     // parity: feat:account.banned-words
     eve_testkit::attest(&["feat:account.banned-words"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 60_003, "demo", "demo-secret", PILOT_1).await;
 
@@ -484,7 +484,7 @@ async fn test_feat_account_in_game_reports() {
     // parity: feat:account.in-game-reports
     eve_testkit::attest(&["feat:account.in-game-reports"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Unauthenticated session rejected

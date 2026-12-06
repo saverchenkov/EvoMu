@@ -1278,7 +1278,7 @@ pub(crate) const METENOX_MAGMATIC_GAS_PER_CYCLE: u32 = 10;
 /// over `cycles` hours for the moon's ore composition (`derive_moon_ores_from_sde`).
 /// DERIVED: Metenox Moon Drill harvests `30,000 m³/hour` of the moon's composition at `40%` efficiency
 /// and outputs only `group_id == 427` Moon Materials (`docs/eve-wiki/Metenox_Moon_Drill.md:15,30`).
-pub(crate) fn derive_metenox_moon_materials(sde: &eve_sde::SdeRegistry, solar_system_id: u32, moon_id: i64, efficiency: f64, cycles: u32) -> Vec<(TypeId, u64)> {
+pub fn derive_metenox_moon_materials(sde: &eve_sde::SdeRegistry, solar_system_id: u32, moon_id: i64, efficiency: f64, cycles: u32) -> Vec<(TypeId, u64)> {
     let composition = super::derive_moon_ores_from_sde(sde, solar_system_id, moon_id);
     let mut totals: std::collections::BTreeMap<TypeId, f64> = std::collections::BTreeMap::new();
     for (ore_tid, frac) in composition {

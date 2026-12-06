@@ -122,7 +122,7 @@ async fn grant_skills_for_type(ctx: &ServerContext, sess: &mut SessionState, typ
 }
 
 async fn setup_world(sess_base: u64, with_corp: Option<(&str, &str)>) -> (Arc<ServerContext>, EsiRouter, &'static OpenApiSpec, SessionState, SessionState, i64) {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();

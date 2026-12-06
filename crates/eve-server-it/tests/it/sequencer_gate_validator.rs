@@ -601,7 +601,7 @@ async fn test_per_entity_materialization_gate_live_and_same_dispatch() {
     assert!(wire.materialized.is_empty());
 
     // Part B: live wire path (`ServerContext` + `wrap_wire_harness` + `SystemHandle`).
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let pilot = gm_pilot_in_space(&ctx, 88_108_402, 88_108_402, 587, JITA_SYS).await;
     let live_sid = pilot.sess.session_id;
@@ -1093,7 +1093,7 @@ async fn test_observability_session_ledger_and_ops_report_sequencer_counters() {
     // parity: feat:navigation.destiny-updates, feat:serverops.server-tick
     eve_testkit::attest(&["feat:navigation.destiny-updates", "feat:serverops.server-tick"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let pilot = gm_pilot_in_space(&ctx, 88_408_401, 88_408_401, 587, JITA_SYS).await;
@@ -1301,7 +1301,7 @@ async fn test_five_owner_observer_live_journeys_monotonic_and_clean() {
 
     // Journey 1: Jita dock -> stationSvc.Undock -> CmdFollowBall -> CmdOrbit -> CmdStop
     {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let (owner_sess, owner_ship) = gm_pilot_docked_in_jita(&ctx, 89_001_001, 89_001_001, 587).await;
         let (obs_sess, obs_ship) = gm_pilot_docked_in_jita(&ctx, 89_001_002, 89_001_002, 587).await;
@@ -1388,7 +1388,7 @@ async fn test_five_owner_observer_live_journeys_monotonic_and_clean() {
 
     // Journey 2: Maurasi (`30_000_140`) CmdWarpToStuff to `group_id == 9` asteroid belt with watcher
     {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let owner = gm_pilot_in_space(&ctx, 89_002_001, 89_002_001, 587, MAURASI_SYS).await;
         let obs = gm_pilot_in_space(&ctx, 89_002_002, 89_002_002, 587, MAURASI_SYS).await;
@@ -1451,7 +1451,7 @@ async fn test_five_owner_observer_live_journeys_monotonic_and_clean() {
 
     // Journey 3: Nullsec (`30_000_021`) missile volley (`499` + `1810`) while orbiting (`CmdOrbit`)
     {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let owner = gm_pilot_in_space(&ctx, 89_003_001, 89_003_001, 16236, NULLSEC_SYS).await;
         let obs = gm_pilot_in_space(&ctx, 89_003_002, 89_003_002, 587, NULLSEC_SYS).await;
@@ -1556,7 +1556,7 @@ async fn test_five_owner_observer_live_journeys_monotonic_and_clean() {
 
     // Journey 4: Nullsec (`30_000_021`) turret kill (`3041` + `246`) -> wreck -> pod via `dogmaIM.Activate`
     {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let owner = gm_pilot_in_space(&ctx, 89_004_001, 89_004_001, 16236, NULLSEC_SYS).await;
         let obs = gm_pilot_in_space(&ctx, 89_004_002, 89_004_002, 587, NULLSEC_SYS).await;
@@ -1645,7 +1645,7 @@ async fn test_five_owner_observer_live_journeys_monotonic_and_clean() {
 
     // Journey 5: Jita -> Perimeter `CmdStargateJump` under TiDi (`0.50`)
     {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let owner = gm_pilot_in_space(&ctx, 89_005_001, 89_005_001, 587, JITA_SYS).await;
         let obs = gm_pilot_in_space(&ctx, 89_005_002, 89_005_002, 587, JITA_SYS).await;

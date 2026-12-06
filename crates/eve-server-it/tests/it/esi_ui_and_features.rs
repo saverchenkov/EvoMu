@@ -96,7 +96,7 @@ fn call(router: &EsiRouter, req: EsiHttpRequest, expected: u16) -> Value {
 }
 
 fn setup_ui_and_features_env() -> (Arc<ServerContext>, EsiRouter) {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let char_id = 90_000_001_i64;
@@ -838,7 +838,7 @@ async fn test_esi_bookmarks_location_skills_opportunities_and_plan_esi_7() {
 
 #[tokio::test]
 async fn test_r3_track6_esi_quasar_destiny_and_dogma_regressions() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 

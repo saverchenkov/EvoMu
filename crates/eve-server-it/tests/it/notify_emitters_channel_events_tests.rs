@@ -18,7 +18,7 @@ fn make_online_ctx() -> (ServerContext, i64) {
     let char_id = 90_000_001;
     db.acquire_online_lock(1, 501, Some(char_id), true, 1_775_400_000)
         .expect("online lock");
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_400_000)));
     (ctx, char_id)
 }

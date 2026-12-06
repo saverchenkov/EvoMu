@@ -91,7 +91,7 @@ async fn test_sleeper_reps_from_sde_and_scram_only_from_class_three_up() {
     eve_testkit::attest(&["feat:npc.sleeper-ewar-by-wormhole-class"]);
 
     // C1 negative case: Sleepers in class 1 w-space never warp scramble.
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let c1 = first_system_of_class(&ctx, 1);
     let (c1_sleepers, c1_scram) = enter_and_engage(&ctx, 77_001, c1).await;
@@ -99,7 +99,7 @@ async fn test_sleeper_reps_from_sde_and_scram_only_from_class_three_up() {
     assert_eq!(c1_scram, 0, "C1 Sleepers must not scramble");
 
     // C3 positive case on a fresh cluster: Sleepers scramble a ship inside scram range.
-    let ctx3 = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx3 = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx3);
     let c3 = first_system_of_class(&ctx3, 3);
     let (c3_sleepers, c3_scram) = enter_and_engage(&ctx3, 77_002, c3).await;

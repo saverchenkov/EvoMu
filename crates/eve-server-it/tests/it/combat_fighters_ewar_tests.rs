@@ -48,7 +48,7 @@ async fn fighter_abilities_scram_neut_ecm_paint_damp_and_multi_batch() {
             FighterAbilitySlot { slot_index: 2, ability_id: 99, cooldown_seconds: None, charges: None },
         ],
     );
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), ctx.db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), ctx.db.clone()).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let f_ewar = 800_000_020i64;
     let f_supp = 800_000_021i64;
     let f_heavy = 800_000_022i64;

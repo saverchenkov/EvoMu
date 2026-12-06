@@ -680,10 +680,10 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
     let server_src = server_dir.join("src");
     let server_services = server_src.join("services");
 
-    // Multi-crate scan covers `eve-server` + `eve-server-bin` (1 prod file) + `eve-quasar-grpc` (3 prod files) + `eve-esi` (20 prod files) + `eve-server-social` (50 prod files).
+    // Multi-crate scan covers `eve-server` + `eve-server-bin` (1 prod file) + `eve-quasar-grpc` (3 prod files) + `eve-esi` (20 prod files) + `eve-server-social` (50 prod files) + `eve-server-economy` (33 prod files).
     let arch_single = crate::arch_debt_ratchet::scan_arch_debt_in_dir(&server_src).unwrap();
     let arch_ws = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(&root).unwrap();
-    assert_eq!(arch_ws.scanned_files, arch_single.scanned_files + 74);
+    assert_eq!(arch_ws.scanned_files, arch_single.scanned_files + 107);
     for (pat, single_rep) in &arch_single.patterns {
         let ws_rep = arch_ws
             .patterns
@@ -697,6 +697,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
                     && !k.starts_with("crates/eve-quasar-grpc/")
                     && !k.starts_with("crates/eve-esi/")
                     && !k.starts_with("crates/eve-server-social/")
+                    && !k.starts_with("crates/eve-server-economy/")
             })
             .map(|(k, &v)| (k.clone(), v))
             .collect();
@@ -735,6 +736,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
             || k.starts_with("crates/eve-quasar-grpc/")
             || k.starts_with("crates/eve-esi/")
             || k.starts_with("crates/eve-server-social/")
+            || k.starts_with("crates/eve-server-economy/")
     };
     let filter_primary_nested =
         |map: &BTreeMap<String, BTreeMap<String, usize>>| -> BTreeMap<String, BTreeMap<String, usize>> {
@@ -759,7 +761,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
 
     let cls_single = crate::classification_ratchet::scan_server_src_dir(&server_src).unwrap();
     let cls_ws = crate::classification_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(cls_ws.files_scanned, cls_single.files_scanned + 74);
+    assert_eq!(cls_ws.files_scanned, cls_single.files_scanned + 107);
     assert_eq!(
         cls_single.per_rule_files,
         filter_primary_nested(&cls_ws.per_rule_files)
@@ -780,7 +782,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
 
     let walk_single = crate::full_table_walk_ratchet::scan_server_src_dir(&server_src).unwrap();
     let walk_ws = crate::full_table_walk_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(walk_ws.files_scanned, walk_single.files_scanned + 74);
+    assert_eq!(walk_ws.files_scanned, walk_single.files_scanned + 107);
     assert_eq!(
         walk_single.per_rule_files,
         filter_primary_nested(&walk_ws.per_rule_files)
@@ -803,12 +805,15 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         crate::quantity_cast_ratchet::scan_services_dir_for_quantity_casts(&server_services)
             .unwrap();
     let qty_ws = crate::quantity_cast_ratchet::scan_workspace_for_quantity_casts(&root).unwrap();
-    assert_eq!(qty_ws.scanned_files, qty_single.scanned_files + 49);
+    assert_eq!(qty_ws.scanned_files, qty_single.scanned_files + 81);
     assert_eq!(qty_single.direct_counts, qty_ws.direct_counts);
     let qty_ws_primary_clamped: BTreeMap<String, usize> = qty_ws
         .clamped_counts
         .iter()
-        .filter(|(k, _)| !k.starts_with("crates/eve-server-social/"))
+        .filter(|(k, _)| {
+            !k.starts_with("crates/eve-server-social/")
+                && !k.starts_with("crates/eve-server-economy/")
+        })
         .map(|(k, &v)| (k.clone(), v))
         .collect();
     assert_eq!(qty_single.clamped_counts, qty_ws_primary_clamped);
@@ -819,7 +824,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
             .copied(),
         Some(1)
     );
-    assert_eq!(qty_ws.findings.len(), qty_single.findings.len() + 1);
+    assert_eq!(qty_ws.findings.len(), qty_single.findings.len() + 4);
 
     let life_single = crate::system_lifecycle_ratchet::SystemLifecycleRatchet::load_default()
         .unwrap()
@@ -829,7 +834,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         .unwrap()
         .verify_workspace(&root)
         .unwrap();
-    assert_eq!(life_ws.scanned_files, life_single.scanned_files + 74);
+    assert_eq!(life_ws.scanned_files, life_single.scanned_files + 107);
     assert_eq!(life_single.rules, life_ws.rules);
 
     let notify_single = crate::notify_ratchet::scan_raw_notify_calls_in_dir(&server_src).unwrap();
@@ -906,11 +911,11 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     assert_eq!(layer_ws.layers, layer_single.layers);
     assert_eq!(
         layer_ws.production.files_scanned,
-        layer_single.production.files_scanned + 74
+        layer_single.production.files_scanned + 107
     );
     assert_eq!(
         layer_ws.test.files_scanned,
-        layer_single.test.files_scanned + 168
+        layer_single.test.files_scanned + 235
     );
     assert_eq!(
         layer_ws
@@ -969,6 +974,7 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
                 && !k.starts_with("crates/eve-quasar-grpc/")
                 && !k.starts_with("crates/eve-esi/")
                 && !k.starts_with("crates/eve-server-social/")
+                && !k.starts_with("crates/eve-server-economy/")
         })
         .map(|(k, &v)| (k.clone(), v))
         .collect();
@@ -982,6 +988,7 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
                 && !k.starts_with("crates/eve-quasar-grpc/")
                 && !k.starts_with("crates/eve-esi/")
                 && !k.starts_with("crates/eve-server-social/")
+                && !k.starts_with("crates/eve-server-economy/")
         })
         .map(|(k, &v)| (k.clone(), v))
         .collect();
@@ -992,7 +999,10 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     let uerr_ws = crate::client_contract::scan_untyped_user_error_in_workspace(&root).unwrap();
     let uerr_ws_primary: BTreeMap<String, usize> = uerr_ws
         .iter()
-        .filter(|(k, _)| !k.starts_with("crates/eve-server-social/"))
+        .filter(|(k, _)| {
+            !k.starts_with("crates/eve-server-social/")
+                && !k.starts_with("crates/eve-server-economy/")
+        })
         .map(|(k, &v)| (k.clone(), v))
         .collect();
     assert_eq!(uerr_single, uerr_ws_primary);

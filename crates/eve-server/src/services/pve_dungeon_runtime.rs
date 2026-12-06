@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "pve_dungeon_runtime_actions.rs"]
-pub(crate) mod actions;
+pub mod actions;
 #[path = "pve_dungeon_runtime_ops.rs"]
 pub(crate) mod ops;
 pub(crate) use ops::apply_finish_dungeon_instance_snap;

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use eve_server::router::{BoundObjectEntry, ServerContext};
-use eve_server::services::industry_pi::pi_colonies::*;
+use eve_server_economy::services::industry_pi::pi_colonies::*;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord, ServerClock,
@@ -33,7 +33,7 @@ fn make_ctx() -> (ServerContext, Arc<VirtualServerClock>) {
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_775_400_000));
     let db = Arc::new(WorldRepository::with_demo_seed());
     db.acquire_online_lock(1, 501, Some(90_000_001), true, 1_775_400_000).unwrap();
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock_dyn: Arc<dyn eve_db::ServerClock> = clock.clone();
     ctx.set_clock(clock_dyn);
     (ctx, clock)

@@ -437,7 +437,6 @@ fn assembled_quasar_gateway_registrations_are_complete_and_reject_duplicates() {
             "quasar_market",
             "quasar_inventory_asset",
             "quasar_assetholding_entitlements",
-            "quasar_economy_planetary_industry",
             "quasar_fleet_navigation_services",
         ]
     );

@@ -120,7 +120,7 @@ async fn test_live_nanite_repair_paste_in_space() {
     // parity: feat:modules.nanite-repair-paste-in-space
     eve_testkit::attest(&["feat:modules.nanite-repair-paste-in-space"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.set_mechanic_rng_seed(Some(2026));
     let kw = HashMap::new();
@@ -303,7 +303,7 @@ async fn test_live_nanite_repair_paste_in_space() {
 #[tokio::test]
 async fn test_live_disruptive_lance() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -430,7 +430,7 @@ async fn test_live_lance_doomsday_directional_geometry() {
     // parity: feat:modules.lance-doomsday-directional-geometry
     eve_testkit::attest(&["feat:modules.lance-doomsday-directional-geometry"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
 

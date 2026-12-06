@@ -199,7 +199,7 @@ async fn test_quasar_cosmetics_market_sde_and_skill_fees() {
         "quasar:eveProto/generated/eve_public/cosmetic/market/skin/listing/api/admin/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let _reg = &ctx.quasar_gateway.descriptors;
 
@@ -343,7 +343,7 @@ async fn test_quasar_cosmetics_market_sde_and_skill_fees() {
 #[tokio::test]
 async fn test_quasar_skinr_sequencing_natural_and_early_completion() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(common::TEST_CLOCK_BASE_UNIX));
     ctx.set_clock(clock.clone());
     let _reg = &ctx.quasar_gateway.descriptors;
@@ -401,7 +401,7 @@ async fn test_quasar_skinr_sequencing_natural_and_early_completion() {
 #[tokio::test]
 async fn test_quasar_sov_hub_workforce_transit_relay_network() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let _reg = &ctx.quasar_gateway.descriptors;
 
@@ -550,7 +550,7 @@ async fn test_quasar_sov_hub_workforce_transit_relay_network() {
 #[tokio::test]
 async fn test_quasar_sov_skyhook_workforce_and_admin_lifecycle() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(common::TEST_CLOCK_BASE_UNIX));
     ctx.set_clock(clock.clone());
     let _reg = &ctx.quasar_gateway.descriptors;

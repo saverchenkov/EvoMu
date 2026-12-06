@@ -114,7 +114,7 @@ async fn test_usersvc_account_profile_and_tokens() {
         "rpc:userSvc.TrashRedeemTokens",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1001, "demo", "demo-secret", P1).await;
 
     // 1. GetUserName
@@ -284,7 +284,7 @@ async fn test_usersvc_mct_resculpt_and_moderation() {
         "rpc:userSvc.ActivateCharacterReSculpt",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1002, "demo", "demo-secret", P1).await;
     s.role = eve_db::service_roles::ROLE_ADMIN | eve_db::service_roles::ROLE_GMS;
 
@@ -498,7 +498,7 @@ async fn test_mailmgr_labels_and_headers() {
         "rpc:mailMgr.RemoveLabels",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1003, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1004, "other", "other-secret", P2).await;
 
@@ -701,7 +701,7 @@ async fn test_mailmgr_read_states_and_trash() {
         "rpc:mailMgr.EmptyTrash",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1005, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1006, "other", "other-secret", P2).await;
 
@@ -952,7 +952,7 @@ async fn test_trade_and_contact_blocklist() {
         "rpc:charMgr.UnblockOwners",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 1007, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1008, "other", "other-secret", P2).await;
 
@@ -1096,7 +1096,7 @@ async fn test_trade_initiate_bound_session_and_manifest_wire() {
     // parity: notify:OnTradeInitiate
     eve_testkit::attest(&["notify:OnTradeInitiate"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         for pid in [P1, P2] {

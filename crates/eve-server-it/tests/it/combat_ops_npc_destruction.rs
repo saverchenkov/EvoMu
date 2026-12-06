@@ -21,7 +21,7 @@ use glam::DVec3;
 
 #[tokio::test]
 async fn destroy_entity_tracked_npc_uses_unified_spawn_manager_path() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
     let npc_id = 950_888_001_i64;
@@ -107,7 +107,7 @@ async fn destroy_entity_tracked_npc_uses_unified_spawn_manager_path() {
 
 #[tokio::test]
 async fn destroy_entity_tracked_npc_credits_corp_project_payout_and_achievement_once() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
     let npc_id = 950_888_002_i64;
@@ -365,7 +365,7 @@ async fn destroy_entity_tracked_npc_credits_corp_project_payout_and_achievement_
 
 #[tokio::test]
 async fn destroy_entity_untracked_spawnnpc_clears_destroyed_npc_cache_across_cycle_cleanup() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
     let npc_type_id = ctx

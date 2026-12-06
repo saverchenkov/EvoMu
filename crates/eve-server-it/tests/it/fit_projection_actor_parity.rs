@@ -533,7 +533,7 @@ async fn fit_projection_actor_parity_differential_in_space_mutations() {
     // Verifies #922 criterion 1: after fitting/unfitting, charge load/swap/unload, stance
     // transitions, overload toggles, skill completion, booster consumption, and implant plug/destroy
     // in space, SystemActor's FitProjection + CombatState + Ball match fresh ctx.fit(ship).
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     common::pin_clock(&ctx);
 
@@ -875,7 +875,7 @@ async fn fit_projection_actor_parity_differential_in_space_mutations() {
 async fn fit_projection_actor_parity_active_hardener_no_skill_queue_and_deactivate() {
     // Verifies #922 criterion 2: active shield and armor hardeners reduce incoming EM damage
     // for a pilot with NO skill queue, and deactivating restores base resists and incoming damage.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(find_seed_under(0.9));
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(find_seed_under(0.9));
     let _guard = common::teardown_guard(&ctx);
     common::pin_clock(&ctx);
 
@@ -1156,7 +1156,7 @@ async fn fit_projection_actor_parity_ecm_jam_and_tracking_disruption_next_cycle(
     // Part B: Mid-fight Tracking Disruption changes FitProjection immediately and takes effect on
     // the NEXT weapon cycle (not mid-cycle), and deactivating TD restores on the following cycle.
     let ecm_hit_seed = find_seed_under(0.15);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(ecm_hit_seed);
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(ecm_hit_seed);
     let _guard = common::teardown_guard(&ctx);
     common::pin_clock(&ctx);
 
@@ -1550,7 +1550,7 @@ async fn fit_projection_actor_parity_5mn_mwd_on_battleship_mass_scaled() {
     // Verifies #922 criterion 4: fitting and activating a 5MN Microwarpdrive on a battleship
     // yields a small velocity gain proportional to (speedFactor/100) * speedBoostFactor / (mass + massAddition),
     // NOT a massive frigate-sized speedup.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     common::pin_clock(&ctx);
 
@@ -1665,7 +1665,7 @@ async fn fit_projection_actor_parity_propulsion_overload_stacking_1364() {
     // Verifies exact Dogma stacking-penalized velocity parity immediately after a single cycle
     // boundary in both Overload and StopOverload directions (no 760.799997 vs 781.25 desync),
     // and immediate velocity reconciliation on stance switch while the afterburner is cycling.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     common::pin_clock(&ctx);
 

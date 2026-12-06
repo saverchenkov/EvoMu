@@ -45,7 +45,7 @@ async fn select_pilot(
 #[tokio::test]
 async fn test_mailing_lists_lifecycle_membership_and_settings() {
     // parity: rpc:mailingListsMgr.Create, rpc:mailingListsMgr.Delete, rpc:mailingListsMgr.GetInfo, rpc:mailingListsMgr.GetJoinedLists, rpc:mailingListsMgr.GetMembers, rpc:mailingListsMgr.GetSettings, rpc:mailingListsMgr.Join, rpc:mailingListsMgr.KickMembers, rpc:mailingListsMgr.Leave, rpc:mailingListsMgr.SetDefaultAccess
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let mut s1 = select_pilot(&ctx, 831, "demo", "demo-secret", P1).await;
     let mut s2 = select_pilot(&ctx, 832, "other", "other-secret", P2).await;
@@ -300,7 +300,7 @@ async fn test_mailing_lists_lifecycle_membership_and_settings() {
 #[tokio::test]
 async fn test_mailing_lists_welcome_mail_and_access_roles() {
     // parity: rpc:mailingListsMgr.ClearEntityAccess, rpc:mailingListsMgr.ClearWelcomeMail, rpc:mailingListsMgr.GetWelcomeMail, rpc:mailingListsMgr.SaveWelcomeMail, rpc:mailingListsMgr.SendWelcomeMail, rpc:mailingListsMgr.SetEntitiesAccess, rpc:mailingListsMgr.SetMembersClear, rpc:mailingListsMgr.SetMembersMuted, rpc:mailingListsMgr.SetMembersOperator
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let mut s1 = select_pilot(&ctx, 841, "demo", "demo-secret", P1).await;
     let mut s2 = select_pilot(&ctx, 842, "other", "other-secret", P2).await;

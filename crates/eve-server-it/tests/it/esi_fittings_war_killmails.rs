@@ -164,7 +164,7 @@ async fn test_esi_fittings_post_and_delete_scopes_errors_and_client_state() {
         "esi:DELETE /characters/{character_id}/fittings/{fitting_id}",
         "feat:esi.fittings.write",
     ]);
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -382,7 +382,7 @@ async fn test_esi_war_killmails_pagination_caching_and_world_state() {
         "esi:GET /wars/{war_id}/killmails",
         "feat:esi.wars.killmails",
     ]);
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let op = OpenApiSpec::pinned()

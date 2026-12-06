@@ -33,12 +33,14 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn make_ctx() -> ServerContext {
     ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::with_demo_seed()))
         .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn test_ctx_and_clock(ts: u64) -> (ServerContext, Arc<VirtualServerClock>) {
     let clock = Arc::new(VirtualServerClock::with_fixed_base(ts));
     let ctx = ServerContext::new()
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
@@ -336,7 +338,9 @@ fn achievement_cdn_uses_dynamic_esi_port_and_matches_achv_flatbuffer_crc() {
 
 #[tokio::test]
 async fn r6_t4_03_quasar_market_acl_redaction_and_esi_public_assigned_contracts() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new()
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let owner_corp = 98_000_301i64;
     let outsider_corp = 98_000_302i64;
     let member_cid = 91_000_301i64;

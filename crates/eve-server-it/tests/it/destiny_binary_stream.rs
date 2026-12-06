@@ -346,7 +346,7 @@ fn test_warp_continuous_physics_curves_and_visual_handoff() {
 #[tokio::test]
 async fn test_server_cmd_warp_to_stuff_uses_sde_ship_warp_speed() {
     // parity: rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9900);
@@ -493,7 +493,7 @@ fn grant_fitting_skills(ctx: &ServerContext, char_id: i64) {
 async fn test_warp_scrambler_disruptor_blocking() {
     // parity: feat:modules.warp-disruptor, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:modules.warp-disruptor"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -933,7 +933,7 @@ async fn test_warp_scrambler_disruptor_blocking() {
 async fn test_hic_warp_disruption_field_generator_bubble_and_focused_script() {
     // parity: feat:modules.warp-disruption-field, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:dogmaIM.LoadAmmo
     eve_testkit::attest(&["feat:modules.warp-disruption-field"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

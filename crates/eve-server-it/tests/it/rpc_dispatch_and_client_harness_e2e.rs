@@ -52,7 +52,7 @@ async fn test_rpc_notify_and_feature_dispatch() {
     assert!(notify_rows >= 50, "expected >= 50 canonical notify rows, got {notify_rows}");
     assert!(feat_rows >= 100, "expected >= 100 canonical feat rows, got {feat_rows}");
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
     let mut sess = SessionState::new(9101);
@@ -224,7 +224,7 @@ async fn test_parity_plan_z6_z7_z8_journeys_coverage_and_acceptance_gate() {
 async fn test_dogma_im_set_session_check_parity() {
     eve_testkit::attest(&["rpc:dogmaIM.SetSessionCheck"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
     let mut sess = SessionState::new(97_301);

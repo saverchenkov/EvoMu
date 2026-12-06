@@ -27,7 +27,7 @@ use eve_esi::esi::runtime_state::{
     EsiMailMeta, EsiRuntimeState,
 };
 use eve_server::router::{BoundObjectEntry, ServerContext};
-use eve_server::services::industry_pi::industry_facilities_bps::{
+use eve_server_economy::services::industry_pi::industry_facilities_bps::{
     save_job_cost_meta, IndustryJobCostMeta,
 };
 use eve_testkit::client_harness::ContractValidationMode;
@@ -1916,6 +1916,7 @@ async fn setup_fixture(sde: Arc<SdeRegistry>) -> MatrixFixture {
     let ctx = Arc::new(
         eve_server::router::TestContext::with_sde_and_repository_rate_budget_disabled(sde, db)
             .into_server()
+            .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
             .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
     common::pin_clock(&ctx);
@@ -7756,6 +7757,7 @@ async fn typed_allowlist_v2_and_denial_error_code_rules() {
     // Live wire-path gate check without SDE: Situation A -> Unauthorized,
     // RpcSceneClass::InSpace in D -> NotInSpace, RpcSceneClass::Docked in E -> MustBeDocked.
     let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()))
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 

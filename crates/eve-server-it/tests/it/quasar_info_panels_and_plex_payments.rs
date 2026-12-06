@@ -58,7 +58,7 @@ async fn test_ui_info_panels_all_eight_panels_e2e() {
     // parity: feat:ui.info-panels
     eve_testkit::attest(&["feat:ui.info-panels"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_char(&ctx, 81_001, "demo", "demo-secret", P1).await;
     let reg = QuasarDescriptorRegistry::open_default().expect("load descriptors");
 
@@ -214,7 +214,7 @@ async fn test_quasar_character_domain_e2e() {
     // parity: feat:quasar.character
     eve_testkit::attest(&["feat:quasar.character"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select_char(&ctx, 81_002, "demo", "demo-secret", P1).await;
 
     // 1. GetNamesByUserRequest
@@ -340,7 +340,7 @@ async fn test_quasar_payment_and_plex_domains_e2e() {
     // parity: feat:quasar.plex
     eve_testkit::attest(&["feat:quasar.payment", "feat:quasar.plex"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select_char(&ctx, 81_004, "demo", "demo-secret", P1).await;
     let mut p2 = select_char(&ctx, 81_005, "other", "other-secret", P2).await;
     let mut rx1 = ctx.quasar_gateway.subscribe_session(&p1, vec![], ctx.now_unix());
@@ -541,7 +541,7 @@ async fn test_quasar_personal_skill_plan_delete_e2e() {
     assert!(reg.get_message("eve_public.character.skill.plan.DeleteResponse").is_some());
     assert!(reg.get_message("eve_public.skill.plan.DeleteResponse").is_some());
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select_char(&ctx, 81_011, "demo", "demo-secret", P1).await;
     let mut p2 = select_char(&ctx, 81_012, "other", "other-secret", P2).await;
     let mut rx1 = ctx.quasar_gateway.subscribe_session(&p1, vec![], ctx.now_unix());

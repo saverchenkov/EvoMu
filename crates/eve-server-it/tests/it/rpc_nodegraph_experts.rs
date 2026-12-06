@@ -50,7 +50,7 @@ async fn setup_pilot(
 // parity: rpc:expertSystemMgr.RemoveMyExpertSystem
 // parity: feat:skills.expert-systems
 async fn test_expert_system_and_browser_lockdown_services() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = setup_pilot(&ctx, 9_301, "demo", "demo-secret", PILOT1).await;
 
@@ -257,7 +257,7 @@ async fn test_expert_system_and_browser_lockdown_services() {
 // parity: rpc:node_graph.process_client_blackboard_request
 // parity: rpc:node_graph.process_client_graph_message
 async fn test_node_graph_blackboard_and_qa_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = setup_pilot(&ctx, 9_302, "demo", "demo-secret", PILOT1).await;
 

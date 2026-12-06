@@ -210,7 +210,7 @@ impl SystemHandle {
     }
 
     #[track_caller]
-    pub(crate) fn cmd_sender(&self) -> &mpsc::Sender<SystemCommand> {
+    pub fn cmd_sender(&self) -> &mpsc::Sender<SystemCommand> {
         assert_no_locks_held();
         &self.cmd_tx
     }

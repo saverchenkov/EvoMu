@@ -27,7 +27,7 @@ async fn test_live_mobile_depot_anchoring_refit_perimeter_and_25pct_reinforcemen
     // parity: feat:modules.mobile-depot-deployment-and-refitting
     eve_testkit::attest(&["feat:modules.mobile-depot-deployment-and-refitting"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 1_000_000_000.0), (PILOT_2, 1_000_000_000.0)]).await;

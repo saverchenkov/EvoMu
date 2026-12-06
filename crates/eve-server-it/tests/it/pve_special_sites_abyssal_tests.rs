@@ -96,7 +96,7 @@ async fn abyssal_pocket_entry_conduit_unlock_cache_wreck_and_filament_deploy() {
             },
         );
     });
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_600_000)));
     let origin_handle = ctx.systems.get_or_spawn(origin_sys);
     let _ = origin_handle

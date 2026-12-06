@@ -120,7 +120,7 @@ fn seed_test_structure(
 #[tokio::test]
 async fn test_structure_settings_parity() {
     // parity: rpc:structureSettings.CharacterCheckService, rpc:structureSettings.CharacterGetService, rpc:structureSettings.CharacterGetServices, rpc:structureSettings.CharacterHasService, rpc:structureSettings.CharacterHasSetting, rpc:structureSettings.clear_memoized, rpc:structureDeployment.Unanchor, rpc:structureDeployment.CancelUnanchor, rpc:structureDeployment.RenameStructure, rpc:structureVulnerability.UpdateReinforceTimesFromClient, rpc:structureDirectory.SetStructureDescription
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const PLAYER_CORP_1: i64 = 98_000_035;
@@ -518,7 +518,7 @@ async fn test_structure_settings_parity() {
 #[tokio::test]
 async fn test_dogma_im_parity() {
     // parity: rpc:dogmaIM.CreateNewbieShip, rpc:dogmaIM.GetRequiredSkillLevels, rpc:dogmaIM.SetSessionCheck, rpc:stationSvc.GetStation
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = setup_pilot(&ctx, 301, "demo", "demo-secret", PILOT1).await;
@@ -820,7 +820,7 @@ fn seed_test_structure(
 #[tokio::test]
 async fn test_structure_guests_hangar_view_and_directory_parity() {
     // parity: rpc:structureDirectory.GetJumpBridgesWithMyAccess, rpc:structureDirectory.GetNearbyJumpBridges, rpc:structureDirectory.GetStructureDescription, rpc:structureDirectory.SetStructureDescription, rpc:structureDirectory.clear_memoized, rpc:structureGuests.GetGuests, rpc:structureHangarViewMgr.GetMyHangarViewState
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 201, "demo", "demo-secret", PILOT1).await;
@@ -1029,7 +1029,7 @@ async fn test_structure_guests_hangar_view_and_directory_parity() {
 #[tokio::test]
 async fn test_pos_mgr_parity() {
     // parity: rpc:posMgr.AnchorOrbital, rpc:posMgr.AnchorStructure, rpc:posMgr.GetControlTowers, rpc:posMgr.GetMoonForTower, rpc:posMgr.GetMoonProcessInfoForTower, rpc:posMgr.OnlineOrbital, rpc:posMgr.SetSessionCheck
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = setup_pilot(&ctx, 401, "demo", "demo-secret", PILOT1).await;
@@ -1185,7 +1185,7 @@ async fn test_pos_mgr_parity() {
 
 #[tokio::test]
 async fn test_wire_upwell_dock_session_guests_dict_and_undock_left_notify_gh1048_1049_1050() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     ctx.db.with_mut_snapshot(|snap| {

@@ -33,7 +33,7 @@ fn fast_demo_ctx() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx
@@ -294,7 +294,7 @@ async fn test_esi_calendar_machonet_roundtrip_and_sqlite_durability() {
 
     // Reopen fresh ServerContext from SQLite and verify full durability
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     eve_server_social::services::fleet_social::hydrate_social_state_from_db(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));

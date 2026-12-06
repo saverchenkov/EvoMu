@@ -99,7 +99,7 @@ async fn test_quasar_campaign_definition_requests() {
         "quasar:eveProto/generated/eve_public/campaign/contributionmethod/definition/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = make_session(31_001, 101, 90_000_101, 98_000_001);
     // 2. Contribution method definitions (GetAllRequest)
@@ -140,7 +140,7 @@ async fn test_quasar_campaign_definition_requests() {
 #[tokio::test]
 async fn test_quasar_sovereignty_resources_mercenaryden_stargate_and_admin_requests() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     const FW_SYS: u32 = eve_server::services::fw_services::HQ_SYSTEM_AMO;
     ctx.db.with_mut_snapshot(|s| {

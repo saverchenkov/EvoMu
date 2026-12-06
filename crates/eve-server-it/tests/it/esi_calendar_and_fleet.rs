@@ -91,7 +91,7 @@ fn make_sess(sess_id: u64, uid: u64, cid: i64, corp_id: i64) -> SessionState {
 
 #[tokio::test]
 async fn test_parity_esi_calendar_full_lifecycle_and_schema_validation() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -244,7 +244,7 @@ async fn test_parity_esi_calendar_sqlite_durability_across_restarts() {
                 if let Some(ch) = snap.characters.get_mut(&cid) { ch.corporation_id = corp_id; ch.user_id = 1; }
             }
         });
-        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx1);
         let router1 = EsiRouter::new(Arc::clone(&ctx1));
 
@@ -266,7 +266,7 @@ async fn test_parity_esi_calendar_sqlite_durability_across_restarts() {
 
     // Reopen database from SQLite file on disk in fresh ServerContext
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
 
@@ -509,7 +509,7 @@ async fn test_parity_remediation_character_calendar_lifecycle_and_sqlite() {
                 snap.characters.insert(cid, ch);
             }
         });
-        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx1);
 
         let mut ceo_sess = make_session(92_001, 1, ceo_id, corp_id);
@@ -594,7 +594,7 @@ async fn test_parity_remediation_character_calendar_lifecycle_and_sqlite() {
 
     // Reopen database from SQLite disk file into fresh ServerContext
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
 

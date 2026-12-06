@@ -69,7 +69,7 @@ fn apply_load_setting(
 
 /// Returns whether `service` is part of the cluster/machoNet infrastructure family
 /// tracked by `MachoClusterState::calls_received`, incrementing the counter when true.
-pub(crate) fn record_call_if_cluster_service(ctx: &ServerContext, service: &str) -> bool {
+pub fn record_call_if_cluster_service(ctx: &ServerContext, service: &str) -> bool {
     let handled = matches!(
         service,
         "machoNet"

@@ -23,7 +23,7 @@ use eve_server::quasar_gateway::{
 };
 use eve_quasar_grpc::quasar_grpc::{frame_grpc_message, handle_quasar_grpc_connection};
 use eve_server::router::ServerContext;
-use eve_server::services::lp_store::PARAGON_CORP_ID;
+use eve_server_economy::services::lp_store::PARAGON_CORP_ID;
 use eve_server::services::quasar_achievements::AchievementManager;
 use eve_server::services::quasar_cosmetics_market::BUYER_FEES_VERSION;
 use eve_server::services::quasar_cosmetics_skinr::{
@@ -65,7 +65,7 @@ impl Drop for TempSqliteDb {
 
 fn boot_sqlite_ctx(path: &Path, now_unix: u64) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(now_unix)));
     Arc::new(ctx)
 }

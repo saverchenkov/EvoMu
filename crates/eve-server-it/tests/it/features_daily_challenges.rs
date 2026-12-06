@@ -22,7 +22,7 @@ const SKILL_RESEARCH_PROJECT_MANAGEMENT: u32 = 12179;
 
 fn open_ctx_at(path: &Path, now_unix: u64) -> ServerContext {
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }

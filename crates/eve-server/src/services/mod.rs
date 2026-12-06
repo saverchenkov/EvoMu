@@ -29,13 +29,10 @@ pub mod npc_runtime_test_helpers;
 pub use combat_crimewatch::combat_weapons;
 pub use combat_crimewatch::combat_weapons_spool;
 pub mod config_service;
-pub mod contracts_service;
-pub use contracts_service as contracts;
 pub mod cosmetics_events;
 pub mod cosmetics_ui_ops;
 pub mod descriptors;
 pub mod encounter_surveillance_system;
-pub mod fast_checkout_and_activity;
 #[cfg(any(test, feature = "testkit"))]
 pub mod fighter_test_helpers;
 pub mod fitting_saved_apply;
@@ -44,10 +41,8 @@ pub mod fitting_module_online;
 pub mod fw_enlistment;
 pub mod fw_gameplay;
 pub mod fw_services;
-pub mod hypernet_raffle_ops;
 pub mod implant_plugging;
 pub mod ingamereport_ops;
-pub mod industry_pi;
 pub mod insurgency_complex_ops;
 pub mod insurgency_services;
 pub mod inventory_bound;
@@ -55,15 +50,10 @@ pub mod inventory_fitting;
 pub mod inventory_fitting_rpc;
 pub mod inventory_stacking;
 pub mod jump_clone_names;
-pub mod lp_store;
-pub mod lp_store_catalog;
 pub mod lookup_svc;
 pub mod macho_cluster_mgmt;
 pub mod map_service;
 pub mod mining_phased_autotarget;
-pub mod market_contracts;
-pub mod market_price_history;
-pub mod market_trading;
 #[cfg(any(test, feature = "testkit"))]
 pub mod mission_fixture;
 pub mod mining_advanced;
@@ -150,7 +140,6 @@ pub mod quasar_cosmetics_skinr;
 pub mod quasar_cosmetics_skinr_seq;
 pub mod quasar_daily_goals;
 mod quasar_daily_goals_admin;
-pub mod quasar_economy_planetary_industry;
 pub mod quasar_entitlement_membership;
 pub mod quasar_inventory_asset;
 pub mod quasar_market;
@@ -199,7 +188,7 @@ pub mod space_nav_movement_guard;
 pub mod space_navigation_advanced;
 pub mod station_structure;
 pub mod station_structure_handlers;
-pub(crate) mod store_purchase_engine;
+pub mod store_purchase_engine;
 pub mod structure_acl_defense_rules;
 pub mod structure_anchoring_rules;
 pub mod structure_control_ops;
@@ -211,9 +200,6 @@ pub mod tactical_modules;
 pub mod tactical_modules_probes;
 pub(crate) mod time_control;
 pub mod tourney_service;
-pub mod wallet_ledger;
-pub mod wallet_serverops;
-pub mod wallet_services_ext;
 pub mod wormhole_lifecycle_ops;
 pub mod wormhole_pve_escalations;
 pub mod wormhole_pve_seeding;
@@ -236,10 +222,6 @@ mod combat_fighters_tubes_and_scoop_unit_tests;
 mod combat_weapons_extra_unit_tests;
 #[cfg(test)]
 mod combat_weapons_spool_extra_unit_tests;
-#[cfg(test)]
-mod contracts_service_extra_unit_tests;
-#[cfg(test)]
-mod contracts_wtb_and_auction_lifecycle_unit_tests;
 #[cfg(test)]
 mod fitting_containers_ships_extra_unit_tests;
 #[cfg(test)]
@@ -309,8 +291,6 @@ mod structure_lifecycle_extra_unit_tests;
 #[cfg(test)]
 mod pve_incursion_lifecycle_extra_unit_tests;
 #[cfg(test)]
-mod pi_helpers_extra_unit_tests;
-#[cfg(test)]
 mod combat_fighters_abilities_extra_unit_tests;
 #[cfg(test)]
 mod wormhole_lifecycle_ops_extra_unit_tests;
@@ -332,16 +312,6 @@ mod agents_missions_helpers_extra_unit_tests;
 mod implant_plugging_extra_unit_tests;
 #[cfg(test)]
 mod tactical_module_mechanics_extra_unit_tests;
-#[cfg(test)]
-mod contracts_deep_extra_unit_tests;
-#[cfg(test)]
-mod contracts_courier_and_auction_unit_tests;
-#[cfg(test)]
-mod industry_deep_extra_unit_tests;
-#[cfg(test)]
-mod industry_jobs_and_facilities_unit_tests;
-#[cfg(test)]
-mod reprocessing_deep_extra_unit_tests;
 
 
 
@@ -371,11 +341,7 @@ mod space_nav_travel_extra_unit_tests;
 
 #[cfg(test)]
 mod space_destiny_commands_and_tether_unit_tests;
-#[cfg(test)]
-mod wallet_services_ext_extra_unit_tests;
 
-#[cfg(test)]
-mod wallet_station_direct_trade_unit_tests;
 #[cfg(test)]
 mod structure_upwell_ops_extra_unit_tests;
 
@@ -453,11 +419,7 @@ mod quasar_market_extra_unit_tests;
 #[cfg(test)]
 mod fitting_mining_lasers_extra_unit_tests;
 
-#[cfg(test)]
-mod market_price_history_extra_unit_tests;
 
-#[cfg(test)]
-mod market_crossed_order_fills_unit_tests;
 
 #[cfg(test)]
 mod quasar_sov_mercden_extra_unit_tests;
@@ -475,8 +437,6 @@ mod space_destiny_deep_extra_unit_tests;
 #[cfg(test)]
 mod wormhole_lifecycle_deep_extra_unit_tests;
 #[cfg(test)]
-mod planetary_interaction_deep_extra_unit_tests;
-#[cfg(test)]
 mod abyssal_void_mgr_deep_extra_unit_tests;
 #[cfg(test)]
 mod abyssal_void_collapse_and_jump_unit_tests;
@@ -489,10 +449,6 @@ mod pve_incursion_lifecycle_deep_extra_unit_tests;
 #[cfg(test)]
 mod pve_incursion_completion_and_tales_unit_tests;
 #[cfg(test)]
-mod market_orders_deep_extra_unit_tests;
-#[cfg(test)]
-mod market_quote_deep_extra_unit_tests;
-#[cfg(test)]
 mod fitting_containers_ships_deep_extra_unit_tests;
 #[cfg(test)]
 mod space_probe_scanning_deep_extra_unit_tests;
@@ -502,8 +458,6 @@ mod mining_sites_deep_extra_unit_tests;
 mod mining_cycle_deep_extra_unit_tests;
 #[cfg(test)]
 mod pve_missions_deep_extra_unit_tests;
-#[cfg(test)]
-mod wallet_accounting_store_deep_extra_unit_tests;
 #[cfg(test)]
 mod auth_login_cluster_deep_extra_unit_tests;
 #[cfg(test)]
@@ -526,8 +480,6 @@ mod tactical_scanners_bays_deep_extra_unit_tests;
 mod warp_jump_gm_tools_deep_extra_unit_tests;
 #[cfg(test)]
 mod abyssal_void_gates_extra_unit_tests;
-#[cfg(test)]
-mod market_orders_escrow_extra_unit_tests;
 #[cfg(test)]
 mod space_entity_mining_extra_unit_tests;
 #[cfg(test)]
@@ -563,8 +515,6 @@ mod discovery_freelance_escrow_security_tests;
 mod insurgency_crab_fob_security_tests;
 #[cfg(test)]
 mod incursion_dungeon_expedition_security_tests;
-#[cfg(test)]
-mod plex_ship_skyhook_link_security_tests;
 #[cfg(test)]
 mod r8_shard_h_security_tests;
 #[cfg(test)]

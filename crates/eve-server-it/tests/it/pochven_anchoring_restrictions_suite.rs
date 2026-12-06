@@ -36,7 +36,7 @@ const ATHANOR_TYPE: u32 = 35835;
 #[tokio::test]
 async fn test_pochven_anchoring_restrictions_customs_office_and_upwell_blocks() {
     // parity: feat:structures.pochven-anchoring-restrictions
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -339,7 +339,7 @@ async fn test_pochven_anchoring_restrictions_customs_office_and_upwell_blocks() 
 #[tokio::test]
 async fn test_pochven_existing_structures_survive_and_remain_operational() {
     // parity: feat:structures.pochven-anchoring-restrictions
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let corp_id = 98_000_102_i64;
     let existing_struct_id = 1_000_000_500_001_i64;

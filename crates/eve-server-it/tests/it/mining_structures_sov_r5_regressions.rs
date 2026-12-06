@@ -24,7 +24,7 @@ async fn login_pilot(ctx: &ServerContext, session: &mut SessionState, user: &str
 
 #[tokio::test]
 async fn test_r5_212_222_corp_hangar_reprocess_compress_decompress_acl_and_ownership() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521201);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -248,7 +248,7 @@ async fn test_r5_212_222_corp_hangar_reprocess_compress_decompress_acl_and_owner
 
 #[tokio::test]
 async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protection() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521301);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -274,10 +274,10 @@ async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protecti
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {
             corp.member_roles.insert(char_id, corp_roles::ROLE_DIRECTOR);
         }
-        eve_server::services::industry_pi::save_orbital_settings(
+        eve_server_economy::services::industry_pi::save_orbital_settings(
             snap,
             planet_id,
-            &eve_server::services::industry_pi::OrbitalCustomsSettings {
+            &eve_server_economy::services::industry_pi::OrbitalCustomsSettings {
                 planet_id,
                 orbital_type_id: 2233,
                 owner_corp_id: corp_id,
@@ -324,7 +324,7 @@ async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protecti
     .await
     .unwrap();
     let (rate, otid) = ctx.db.with_snapshot(|snap| {
-        eve_server::services::industry_pi::resolve_character_orbital_access_and_tax(
+        eve_server_economy::services::industry_pi::resolve_character_orbital_access_and_tax(
             snap, char_id, planet_id,
         )
         .unwrap()
@@ -365,14 +365,14 @@ async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protecti
         );
     });
     let import_err = ctx.db.try_with_mut_snapshot(|snap| {
-        eve_server::services::industry_pi::consume_pi_import_commodities(snap, char_id, planet_id, 2389, 100, None, Some(60_003_760), None)
+        eve_server_economy::services::industry_pi::consume_pi_import_commodities(snap, char_id, planet_id, 2389, 100, None, Some(60_003_760), None)
     });
     assert!(import_err.is_err(), "Contract-locked PI items must not be consumed by PI import");
 }
 
 #[tokio::test]
 async fn test_r5_215_acl_manager_cannot_demote_admin_or_leak_group_members() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s_admin = SessionState::new(521501);
     let mut s_mgr = SessionState::new(521502);
     let mut s_outsider = SessionState::new(521503);
@@ -424,7 +424,7 @@ async fn test_r5_215_acl_manager_cannot_demote_admin_or_leak_group_members() {
 
 #[tokio::test]
 async fn test_r5_217_ess_reserve_bank_pulse_cooldown_and_exhaustion() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521701);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -495,7 +495,7 @@ async fn test_r5_217_ess_reserve_bank_pulse_cooldown_and_exhaustion() {
 
 #[tokio::test]
 async fn test_r5_218_219_220_221_223_224_mining_moon_drill_asset_safety_fw_insurgency() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521801);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;

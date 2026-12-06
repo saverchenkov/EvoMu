@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 eve-server = { path = "../eve-server" }
+eve-server-economy = { path = "../eve-server-economy" }
 eve-db = { path = "../eve-db" }
 eve-sde = { path = "../eve-sde" }
 eve-machonet = { path = "../eve-machonet" }
@@ -25,14 +26,15 @@ tracing.workspace = true
 
 [features]
 default = []
-demo-seed = ["eve-server/demo-seed", "eve-db/demo-seed"]
-lock-rank = ["eve-server/lock-rank", "eve-db/lock-rank"]
-testkit = ["eve-server/testkit", "eve-db/testkit", "eve-proto/testkit", "dep:eve-testkit"]
+demo-seed = ["eve-server/demo-seed", "eve-server-economy/demo-seed", "eve-db/demo-seed"]
+lock-rank = ["eve-server/lock-rank", "eve-server-economy/lock-rank", "eve-db/lock-rank"]
+testkit = ["eve-server/testkit", "eve-server-economy/testkit", "eve-db/testkit", "eve-proto/testkit", "dep:eve-testkit"]
 
 [dev-dependencies]
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
 eve-proto = { path = "../eve-proto", features = ["testkit"] }
 eve-server = { path = "../eve-server", features = ["demo-seed", "testkit"] }
+eve-server-economy = { path = "../eve-server-economy", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }
 http.workspace = true
 rusqlite.workspace = true

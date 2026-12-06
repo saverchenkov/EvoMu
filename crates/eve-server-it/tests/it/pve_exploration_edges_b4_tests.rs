@@ -34,7 +34,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn edge_ctx() -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_750_000_000)));
     ctx

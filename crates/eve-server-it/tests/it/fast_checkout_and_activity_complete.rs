@@ -107,7 +107,7 @@ async fn test_fast_checkout_and_activity_complete() {
         "rpc:activityMgr.SetActivitiesPopState",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = login_pilot_char(&ctx, 1201, "demo", "demo-secret", CHAR_ID).await;
@@ -806,13 +806,13 @@ async fn test_fast_checkout_buy_offer_payload_and_vault_reload() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&db_path);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 1205, "demo", "demo-secret", CHAR_ID).await;
     let user_id = sess.user_id.expect("user_id");
 
     common::seed_fast_checkout_plex_offer(&ctx, user_id, 1001, 110, 499);
-    eve_server::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, user_id, true);
+    eve_server_economy::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, user_id, true);
 
     let offers_rep = rpc(&ctx, &mut sess, "FastCheckoutService", "GetOffersForUser", &[]).await.expect("GetOffersForUser");
     let PyRep::Dict(offers_dict) = offers_rep else { panic!("Expected dict"); };
@@ -845,7 +845,7 @@ async fn test_fast_checkout_buy_offer_payload_and_vault_reload() {
     drop(ctx);
 
     let db_reloaded = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen_sqlite"));
-    let ctx_reloaded = ServerContext::with_repository(db_reloaded).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx_reloaded = ServerContext::with_repository(db_reloaded).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx_reloaded.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     let vault_after_reload = ctx_reloaded
         .db

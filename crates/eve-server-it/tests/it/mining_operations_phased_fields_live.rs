@@ -35,7 +35,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_live_mining_goals_and_market() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let jita_sys_id = 30_000_142_u32;
@@ -388,7 +388,7 @@ async fn test_live_phased_asteroid_fields_anchor_and_wormhole_sites() {
         "feat:mining.wormhole-ore-sites",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let jita_sys = 30_000_142_u32;

@@ -48,7 +48,7 @@ async fn select_pilot(
 #[tokio::test]
 async fn test_mail_mgr_lifecycle_headers_body_and_sync() {
     // parity: rpc:mailMgr.AssignLabels, rpc:mailMgr.CreateLabel, rpc:mailMgr.DeleteLabel, rpc:mailMgr.DeleteMail, rpc:mailMgr.EditLabel, rpc:mailMgr.GetBody, rpc:mailMgr.GetLabels, rpc:mailMgr.GetMailHeaders, rpc:mailMgr.PokePlayerAboutChatMsgGm, rpc:mailMgr.RemoveLabels, rpc:mailMgr.ReplaceLabels, rpc:mailMgr.SyncMail, rpc:mailMgr.iteritems, rpc:mailMgr.itervalues, rpc:mailMgr.keys
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let mut s1 = select_pilot(&ctx, 811, "demo", "demo-secret", P1).await;
     let mut s2 = select_pilot(&ctx, 812, "other", "other-secret", P2).await;
@@ -394,7 +394,7 @@ async fn test_mail_mgr_lifecycle_headers_body_and_sync() {
 #[tokio::test]
 async fn test_mail_mgr_read_states_and_trash_operations() {
     // parity: rpc:mailMgr.EmptyTrash, rpc:mailMgr.MarkAllAsRead, rpc:mailMgr.MarkAllAsUnread, rpc:mailMgr.MarkAsRead, rpc:mailMgr.MarkAsReadByLabel, rpc:mailMgr.MarkAsReadByList, rpc:mailMgr.MarkAsUnread, rpc:mailMgr.MarkAsUnreadByLabel, rpc:mailMgr.MarkAsUnreadByList, rpc:mailMgr.MoveAllFromTrash, rpc:mailMgr.MoveAllToTrash, rpc:mailMgr.MoveFromTrash, rpc:mailMgr.MoveToTrash, rpc:mailMgr.MoveToTrashByLabel, rpc:mailMgr.MoveToTrashByList
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let mut s1 = select_pilot(&ctx, 821, "demo", "demo-secret", P1).await;
     let mut s2 = select_pilot(&ctx, 822, "other", "other-secret", P2).await;

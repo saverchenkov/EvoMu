@@ -49,7 +49,7 @@ fn clone_seeded_char(
 
 #[tokio::test]
 async fn r5_225_226_227_231_corp_wallet_transfer_applications_titles_votes_and_ads() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let station_id = 60_003_760_i64;
     let sys_id = 30_000_142_u32;
@@ -231,7 +231,7 @@ async fn r5_225_226_227_231_corp_wallet_transfer_applications_titles_votes_and_a
 
 #[tokio::test]
 async fn r5_228_229_230_233_fleet_warp_conduit_hierarchy_trash_and_alsc_cache() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let station_id = 60_003_760_i64;
     let sys_jita = 30_000_142_u32;
@@ -527,7 +527,7 @@ async fn r5_228_229_230_233_fleet_warp_conduit_hierarchy_trash_and_alsc_cache() 
 
 #[tokio::test]
 async fn r5_232_234_235_236_237_projects_skills_fitting_clones_and_agents() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let station_id = 60_003_760_i64;
     let sys_id = 30_000_142_u32;

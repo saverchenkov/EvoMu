@@ -143,7 +143,7 @@ pub(crate) fn make_ability_test_ctx() -> (ServerContext, SessionState, i64, i64,
         },
     );
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001i64;
     let ship_id = 200_000_001i64;
     let sys_id = 30_000_142u32;

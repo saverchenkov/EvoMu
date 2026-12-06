@@ -69,7 +69,7 @@ async fn test_metaliminal_storms_roaming_dogma_effects_and_sites() {
     // parity: feat:pve.metaliminal-storms, rpc:map.GetAllRoamingWeatherSystems
     eve_testkit::attest(&["feat:pve.metaliminal-storms"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ensure_special_sites_spawned(&ctx).await;
 
@@ -160,7 +160,7 @@ async fn test_metaliminal_storms_roaming_dogma_effects_and_sites() {
 
 #[tokio::test]
 async fn test_homefront_site_instances_v24_registry_and_completion() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ensure_special_sites_spawned(&ctx).await;
 

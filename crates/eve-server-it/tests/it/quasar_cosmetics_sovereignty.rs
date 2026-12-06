@@ -86,7 +86,7 @@ async fn q_final_cosmetics_titles_palette_market() {
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/cosmetic/ship/api/request_pb2.pyj").expect("fd").package, "eve_public.cosmetic.ship.api");
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/cosmetic/structure/paintwork/api/admin/admin_pb2.pyj").expect("fd").package, "eve_public.cosmetic.structure.paintwork.license.api.admin");
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(40_001, 90_000_201, 98_000_001);
 
@@ -141,7 +141,7 @@ async fn q_final_entitlements_faction_freelance_payment_stargate() {
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/payment/purchase/api_pb2.pyj").expect("fd").package, "eve_public.payment.purchase.api");
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/plex/vault/transaction/api/requests_pb2.pyj").expect("fd").package, "eve_public.plex.vault.transaction.api");
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|s| {
         s.fw_system_occupations.insert(30_000_142, eve_db::snapshot_ext::FwSystemOccupationRecord {
@@ -339,7 +339,7 @@ async fn q_final_cosmetic_skinr_and_tale_notices() {
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/cosmetic/ship/api/notice_pb2.pyj").expect("fd").package, "eve_public.cosmetic.ship.api");
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/tale/api/notices_pb2.pyj").expect("fd").package, "eve_public.tale.api");
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(40_004, 90_000_204, 98_000_001);
 
@@ -412,7 +412,7 @@ async fn q_final_sovereignty_and_goals_notices() {
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/sovereignty/mercenaryden/api/notices_pb2.pyj").expect("fd").package, "eve_public.sovereignty.mercenaryden.api");
     assert_eq!(reg.get_file_by_pyj("eveProto/generated/eve_public/sovereignty/skyhook/api/notices_pb2.pyj").expect("fd").package, "eve_public.sovereignty.skyhook.api");
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(40_005, 90_000_205, 98_000_001);
 

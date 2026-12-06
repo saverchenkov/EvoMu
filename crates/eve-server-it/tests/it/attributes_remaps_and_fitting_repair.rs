@@ -52,7 +52,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
     // parity: feat:attributes.booster-duration-biology
     eve_testkit::attest(&["feat:attributes.booster-duration-biology"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_001, PILOT_1).await;
     let kw = HashMap::new();
@@ -142,7 +142,7 @@ async fn test_neural_remap_defaults_constraints_and_consumption_order() {
     // parity: feat:attributes.remap-defaults-and-order
     eve_testkit::attest(&["feat:attributes.remap-defaults-and-order"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_002, PILOT_1).await;
     let kw = HashMap::new();
@@ -264,7 +264,7 @@ async fn test_nanite_repair_paste_consumption_skill_scaling_and_burnout() {
     // parity: feat:fitting.nanite-repair-paste-consumption
     eve_testkit::attest(&["feat:fitting.nanite-repair-paste-consumption"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_003, PILOT_1).await;
     let kw = HashMap::new();
@@ -432,7 +432,7 @@ async fn test_strip_fitting_docked_modules_charges_drones_and_rig_exclusion() {
     // parity: feat:fitting.strip-fitting
     eve_testkit::attest(&["feat:fitting.strip-fitting"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_004, PILOT_1).await;
     let kw = HashMap::new();

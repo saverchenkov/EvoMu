@@ -47,7 +47,8 @@ pub(super) fn open_ctx(db_path: &Path, now_unix: u64) -> (ServerContext, Arc<Vir
     }
     let clock = Arc::new(VirtualServerClock::with_fixed_base(now_unix));
     repo.set_clock(clock.clone());
-    let ctx = ServerContext::with_sde_and_repository(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde.clone(), repo)
+    let ctx = ServerContext::with_sde_and_repository(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde.clone(), repo)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
@@ -775,7 +776,7 @@ async fn test_d6_warfare_fw_sov_and_insurgency_persist_and_rollback() {
 
 #[tokio::test]
 async fn e2e_12_crimewatch_highsec_attack_concord_response_and_kill_right_engagement() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(std::sync::Arc::new(
         eve_db::VirtualServerClock::with_fixed_base(1_800_000_000),
     ));

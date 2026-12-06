@@ -43,7 +43,7 @@ fn get_bool(rep: &PyRep, key: &str) -> Option<bool> {
 #[tokio::test]
 async fn test_fleet_object_and_manager_lifecycle() {
     // parity: rpc:fleetObjectHandler.CreateFleet, rpc:fleetObjectHandler.FinishMove, rpc:fleetObjectHandler.GetInitState, rpc:fleetObjectHandler.GetJoinRequests, rpc:fleetObjectHandler.GetWings, rpc:fleetObjectHandler.Init, rpc:fleetObjectHandler.MakeLeader, rpc:fleetMgr.AddToWatchlist, rpc:fleetMgr.RegisterForDamageUpdates, rpc:fleetMgr.RemoveFromWatchlist
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid3 = ctx.db.provision_player_account("pilot3", "p3-sec");

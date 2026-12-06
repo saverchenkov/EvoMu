@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 #[tokio::test]
 async fn test_r4_164_sov_hub_install_upgrade_ownership_flag_and_stack_split() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(16401);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -226,7 +226,7 @@ async fn test_r4_164_sov_hub_install_upgrade_ownership_flag_and_stack_split() {
 
 #[tokio::test]
 async fn test_r4_165_mining_drone_waste_probability_normalization() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     // Verify SDE attr 3154 on Mining Drone II (type 10248) is 34.0 (percentage points)
     let raw_3154 = ctx
@@ -247,7 +247,7 @@ async fn test_r4_165_mining_drone_waste_probability_normalization() {
 
 #[tokio::test]
 async fn test_r4_166_structure_fit_module_splits_stack() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(16601);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -356,7 +356,7 @@ async fn test_r4_166_structure_fit_module_splits_stack() {
 
 #[tokio::test]
 async fn test_r4_167_reprocess_and_compress_flag_ownership_and_acl() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(16701);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -440,7 +440,7 @@ async fn test_r4_167_reprocess_and_compress_flag_ownership_and_acl() {
 
 #[tokio::test]
 async fn test_r4_168_moon_resources_auth_and_observer_ledger_validation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(16801);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -512,7 +512,7 @@ async fn test_r4_168_moon_resources_auth_and_observer_ledger_validation() {
 
 #[tokio::test]
 async fn test_r4_169_asset_safety_contract_lock_and_nested_container_value() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(16901);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -673,7 +673,7 @@ async fn test_r4_169_asset_safety_contract_lock_and_nested_container_value() {
 
 #[tokio::test]
 async fn test_gh784_788_reprocess_from_docked_ship_ore_hold_and_live_notifications() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(17841);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

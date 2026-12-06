@@ -83,7 +83,7 @@ fn colocate_with_agent(
 #[tokio::test]
 async fn test_mission_lp_isk_reward_formula() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 604, "demo", "demo-secret", char_id).await;
@@ -245,7 +245,7 @@ async fn test_mission_bonus_timer() {
     // parity: feat:pve.mission-bonus-timer
     eve_testkit::attest(&["feat:pve.mission-bonus-timer"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 605, "demo", "demo-secret", char_id).await;
@@ -386,7 +386,7 @@ async fn test_mission_offer_expiry_no_penalty() {
     // parity: feat:pve.mission-offer-expiry-no-penalty
     eve_testkit::attest(&["feat:pve.mission-offer-expiry-no-penalty"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 606, "demo", "demo-secret", char_id).await;
@@ -569,7 +569,7 @@ async fn test_mission_level_clone_and_space_restrictions() {
     // parity: feat:pve.mission-level-clone-and-space-restrictions
     eve_testkit::attest(&["feat:pve.mission-level-clone-and-space-restrictions"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 607, "demo", "demo-secret", char_id).await;
@@ -662,7 +662,7 @@ async fn test_research_agent_daily_mission() {
     // parity: feat:pve.research-agent-daily-mission
     eve_testkit::attest(&["feat:pve.research-agent-daily-mission"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 608, "demo", "demo-secret", char_id).await;

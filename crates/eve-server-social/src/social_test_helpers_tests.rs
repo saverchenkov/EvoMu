@@ -31,10 +31,13 @@ pub(crate) fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(crate::service_layer_bundle())
         .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new().with_service_layer_bundle(crate::service_layer_bundle());
+        let ctx = ServerContext::new()
+            .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
+            .with_service_layer_bundle(crate::service_layer_bundle());
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
@@ -271,6 +274,7 @@ pub(crate) fn make_fighter_ctx_and_session(
 ) -> (ServerContext, SessionState, i64, i64, u32) {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let ctx = ServerContext::with_sde_and_repository(make_fighter_sde(), db.clone())
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(crate::service_layer_bundle());
     let char_id = 90_000_001i64;
     let ship_id = 200_000_001i64;
@@ -300,7 +304,9 @@ const FLEET_JOB_CREATOR: u32 = 2;
 
 pub(crate) fn test_ctx_and_clock(ts: u64) -> (ServerContext, Arc<VirtualServerClock>) {
     let clock = Arc::new(VirtualServerClock::with_fixed_base(ts));
-    let ctx = ServerContext::new().with_service_layer_bundle(crate::service_layer_bundle());
+    let ctx = ServerContext::new()
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
+        .with_service_layer_bundle(crate::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }

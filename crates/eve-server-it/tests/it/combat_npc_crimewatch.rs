@@ -44,7 +44,7 @@ async fn test_c3_wrecks_loot_50pct_ownership_killmails_esi_hash_pod_corpse_and_s
         "feat:combat.self-destruct-pod",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let attacker_id = 90_000_001;
     let ewar_helper_id = 90_000_003;
@@ -343,7 +343,7 @@ async fn test_c8_crimewatch_safety_timers_restrictions_and_lowsec_pod() {
         "feat:navigation.wormhole-aggression-exemption",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_a = 90_000_001;
     let char_b = 90_000_002;
@@ -524,7 +524,7 @@ async fn test_c8_crimewatch_npc_timers_duels_logi_assistance_and_outlaw() {
         "feat:npc.concord-npc",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_a = 90_000_001;
     let char_b = 90_000_002;
@@ -765,7 +765,7 @@ async fn test_c8_crimewatch_faction_police_killrights_tags_and_sentries() {
         "feat:crimewatch.faction-police-thresholds",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_a = 90_000_001;
     let char_b = 90_000_002;
     let ship_a = 100_000_001;

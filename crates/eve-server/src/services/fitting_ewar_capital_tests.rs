@@ -262,7 +262,7 @@ async fn prepare_ewar_and_capital_module_validates_hull_groups_and_prepares_adc_
 
 #[tokio::test]
 async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invariants() {
-    use eve_db::{corp_roles, InventoryFlag, InventoryItemRecord, IskCents};
+    use eve_db::{corp_roles, InventoryFlag, InventoryItemRecord};
     use eve_destiny::{Ball, CombatState, MovementMode, TargetLock};
     use eve_machonet::SessionState;
     use glam::DVec3;
@@ -328,8 +328,8 @@ async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invarian
     assert_eq!(ctx_b.alloc_transport_session_id(), 10_000);
     assert_eq!(ctx.alloc_transport_session_id(), 10_003);
 
-    // 3. #938 + #837: `account.GetCashBalance(1)` returns corp wallet balance for authorized role
-    //    and denies unauthorized members even if `session.corp_role` is stale `u64::MAX`.
+    // 3. #837: `require_corp_profile_manager` / `has_structure_manager_role` must reject
+    //    stale `session.corp_role` (economy `account.GetCashBalance` corp checks live in `eve-server-economy`).
     let corp_id = 98_000_001_i64;
     let ceo_id = 90_000_001_i64;
     let member_id = 90_000_002_i64;
@@ -354,15 +354,7 @@ async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invarian
         None,
     );
     ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&ceo_id) {
-            ch.balance = IskCents::from_isk(1_234);
-        }
-        if let Some(ch) = snap.characters.get_mut(&member_id) {
-            ch.balance = IskCents::from_isk(5_678);
-        }
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {
-            corp.set_division_balance(1, IskCents::from_isk(77_000_000));
-            corp.set_division_balance(3, IskCents::from_isk(33_000_000));
             corp.member_roles.insert(member_id, 0);
         }
     });
@@ -372,68 +364,6 @@ async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invarian
     ceo_sess.character_id = Some(ceo_id);
     ceo_sess.corporation_id = Some(corp_id);
     ceo_sess.corp_role = u64::MAX;
-
-    let personal_bal = ctx
-        .dispatch_rpc(
-            &mut ceo_sess,
-            "account",
-            None,
-            "GetCashBalance",
-            &[PyRep::Integer(0)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("personal GetCashBalance(0)");
-    assert_eq!(personal_bal.as_f64(), Some(1_234.0));
-
-    let corp_bal_div1 = ctx
-        .dispatch_rpc(
-            &mut ceo_sess,
-            "account",
-            None,
-            "GetCashBalance",
-            &[PyRep::Integer(1)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corp GetCashBalance(1)");
-    assert_eq!(corp_bal_div1.as_f64(), Some(77_000_000.0));
-
-    let corp_bal_div3 = ctx
-        .dispatch_rpc(
-            &mut ceo_sess,
-            "account",
-            None,
-            "GetCashBalance",
-            &[PyRep::Bool(true), PyRep::Integer(1002)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corp GetCashBalance(True, 1002)");
-    assert_eq!(corp_bal_div3.as_f64(), Some(33_000_000.0));
-
-    // Member with stale `session.corp_role = u64::MAX` but `0` in DB is denied on corp wallet query (#837 + #938)
-    let mut stale_member_sess = SessionState::default();
-    stale_member_sess.user_id = Some(2);
-    stale_member_sess.character_id = Some(member_id);
-    stale_member_sess.corporation_id = Some(corp_id);
-    stale_member_sess.corp_role = u64::MAX;
-    let denied_bal = ctx
-        .dispatch_rpc(
-            &mut stale_member_sess,
-            "account",
-            None,
-            "GetCashBalance",
-            &[PyRep::Integer(1)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("stale session.corp_role must not grant corp wallet balance access");
-    assert_eq!(denied_bal.code, "CrpAccessDenied");
 
     // Depose CEO via DB / vote state: `ceo_sess` still has stale `session.corp_role = u64::MAX`,
     // and `require_corp_profile_manager` / `has_structure_manager_role` must reject stale `session.corp_role` (#837).

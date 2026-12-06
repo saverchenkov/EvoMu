@@ -1684,7 +1684,7 @@ async fn test_rpc_map_svc_stations_history_visits() {
         .with_snapshot(|s| s.clone());
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = demo_snap);
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let now = ctx.now_unix_secs();
     ctx.db.with_mut_snapshot(|snap| {
@@ -2592,7 +2592,7 @@ async fn test_rpc_utility_services_batch_complete() {
     let ctx_reloaded = ServerContext::with_sde_and_repository(
         std::sync::Arc::clone(&ctx.sde),
         std::sync::Arc::clone(&ctx.db),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx_reloaded);
     let mut sess_reloaded = SessionState::new(1003);
     common::login_pilot(&ctx_reloaded, &mut sess_reloaded, "demo", "demo-secret").await;

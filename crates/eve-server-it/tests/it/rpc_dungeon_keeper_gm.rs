@@ -74,7 +74,7 @@ async fn test_gm_dungeon_editor_methods() {
     // parity: rpc:dungeon.DEGetRoomObjectPaletteData
     // parity: rpc:dungeon.DEGetRooms
     // parity: feat:admin.gm-dungeon-editor
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -395,7 +395,7 @@ async fn test_keeper_and_alpha_injector_services() {
     // parity: rpc:keeper.IsOperationSite
     // parity: rpc:alphaInjectorMgr.GetNextAvailableInjection
     // parity: feat:skills.alpha-injector
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 

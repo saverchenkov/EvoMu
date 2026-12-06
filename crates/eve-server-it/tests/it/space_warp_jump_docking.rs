@@ -18,7 +18,7 @@ async fn test_sp5_docking_and_undocking_station_structure_and_boarding() {
     // parity: feat:ships.board-ship, feat:navigation.undock, feat:navigation.dock-station, feat:navigation.dock-structure, notify:OnSessionChanged, rpc:charUnboundMgr.SelectCharacterID, rpc:ship.Board, rpc:structureDocking.Dock, rpc:structureDocking.Undock
     eve_testkit::attest(&["plan:SP-5", "feat:ships.board-ship", "feat:navigation.undock", "feat:navigation.dock-station", "feat:navigation.dock-structure"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(2003);
@@ -593,7 +593,7 @@ async fn test_sp3_warp_to_disrupted_capacitor_cost_and_exit_invulnerability() {
     // parity: feat:navigation.warp-to, feat:navigation.warp-disrupted, feat:navigation.warp-capacitor-cost, feat:navigation.warp-exit-invulnerability, rpc:beyonce.UpdateStateRequest, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:navigation.warp-to", "feat:navigation.warp-disrupted", "feat:navigation.warp-capacitor-cost", "feat:navigation.warp-exit-invulnerability"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(3002);
@@ -1018,7 +1018,7 @@ async fn test_sp4_stargate_capital_restriction_session_timers_and_jump_cloak_imm
     // parity: feat:navigation.stargate-capital-restriction, feat:navigation.jump-cloak-immunities, rpc:beyonce.SetSessionCheck, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:navigation.stargate-capital-restriction", "feat:navigation.jump-cloak-immunities"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(3003);
@@ -1367,7 +1367,7 @@ async fn test_sp4_stargate_capital_restriction_session_timers_and_jump_cloak_imm
 
 #[tokio::test]
 async fn test_r_nav_01_structure_fuel_flag_172_ansiblex_and_jettison() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(3004);
@@ -1505,7 +1505,7 @@ async fn test_r_nav_01_structure_fuel_flag_172_ansiblex_and_jettison() {
 
 #[tokio::test]
 async fn test_r_nav_02_sync_tether_immobilizing_module_lock_order() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
@@ -1741,7 +1741,7 @@ async fn test_space_navigation_ansiblex_and_bastion_blocks() {
         "feat:navigation.bastion-siege-style-gate-blocks",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let ship1_pos = DVec3::new(10_000_000.0, 0.0, 0.0);
@@ -2272,7 +2272,7 @@ const SHIP_2: i64 = 83_200_002;
 async fn test_space_navigation_cloak_targeting_delay_and_overrides() {
     eve_testkit::attest(&["feat:navigation.cloak-targeting-delay"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let origin_pos = DVec3::new(15_000_000.0, 0.0, 0.0);
@@ -2937,7 +2937,7 @@ async fn test_space_navigation_cloak_targeting_delay_and_overrides() {
 
 #[tokio::test]
 async fn it_dock_enforces_2500m_perimeter_even_with_nonempty_session_address() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9876);
@@ -3120,7 +3120,7 @@ async fn test_1051_ratcheted_arriving_warp_dock_structure_and_station() {
         ContractValidationMode,
     };
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -3353,7 +3353,7 @@ async fn test_1051_live_tcp_macho_dock_splits_warp_stop_and_session_change_settl
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -3669,7 +3669,7 @@ async fn test_1051_live_tcp_macho_dock_splits_warp_stop_and_session_change_settl
 
 #[tokio::test]
 async fn it_titan_keepstar_docking_and_fax_stargate_jump_use_ship_ball_radius() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9877);
@@ -4073,7 +4073,7 @@ fn slim_activation_state(slim: &PyRep) -> Option<i64> {
 #[tokio::test]
 async fn gate_opens_through_activating_state() {
     // parity: feat:navigation.stargate-jump, destiny:OnSpecialFX
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.systems.set_lazy_stargate_activation(true);
     let gate = pick_non_special_roundtrip_gate(&ctx);
@@ -4178,7 +4178,7 @@ fn assert_gate_closed_client_error(err: &eve_proto::BridgeRpcError) {
 #[tokio::test]
 async fn jump_closed_gate_raises_custominfo_gateclosed() {
     // parity: feat:navigation.stargate-jump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -4320,7 +4320,7 @@ async fn jump_outside_2500m_on_gate(
 #[tokio::test]
 async fn jump_outside_2500m_raises_client_user_error() {
     // parity: feat:navigation.stargate-jump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let mut cases = vec![(gate.clone(), 91_080_003_i64, 101_080_003_i64)];
@@ -4368,7 +4368,7 @@ async fn jump_outside_2500m_raises_client_user_error() {
 #[tokio::test]
 async fn closed_gate_jump_does_not_load_destination() {
     // parity: feat:navigation.stargate-jump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -4422,7 +4422,7 @@ async fn closed_gate_jump_does_not_load_destination() {
 #[tokio::test]
 async fn direct_stargate_jump_within_2500m_wakes_lazy_unloaded_gate_gh_1413() {
     // parity: feat:navigation.stargate-jump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.systems.set_lazy_stargate_activation(true);
     let gate = ctx
@@ -4514,7 +4514,7 @@ async fn direct_stargate_jump_within_2500m_wakes_lazy_unloaded_gate_gh_1413() {
 #[tokio::test]
 async fn rejected_stargate_jump_never_loads_lazy_destination_gh_1413() {
     // parity: feat:navigation.stargate-jump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.systems.set_lazy_stargate_activation(true);
     let gate = pick_non_special_roundtrip_gate(&ctx);
@@ -4743,7 +4743,7 @@ async fn rejected_stargate_jump_never_loads_lazy_destination_gh_1413() {
 #[tokio::test]
 async fn gate_fx_v24_controller_events_and_cloak_isolation() {
     // parity: feat:navigation.stargate-jump, destiny:OnSpecialFX, destiny:AddBalls2
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let dest_gate = ctx.sde.jumps[&gate.destination_stargate_id].clone();
@@ -4926,7 +4926,7 @@ async fn gate_fx_v24_controller_events_and_cloak_isolation() {
 #[tokio::test]
 async fn tidi_notice_precedes_ballpark_on_jump_in() {
     // parity: feat:navigation.stargate-jump, feat:serverops.time-dilation, notify:DoSimClockRebase, destiny:AddBalls2
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -5023,7 +5023,7 @@ async fn tidi_notice_precedes_ballpark_on_jump_in() {
 #[tokio::test]
 async fn jump_clock_continuity_across_tidi() {
     // parity: feat:navigation.stargate-jump, feat:navigation.session-change-timer, feat:serverops.time-dilation
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -5133,7 +5133,7 @@ async fn jump_clock_continuity_across_tidi() {
 async fn zarzakh_toll_rejections_never_load_lazy_zarzakh_gh_1429() {
     // parity: feat:navigation.stargate-jump, feat:navigation.zarzakh-gate-toll
     const ZARZAKH_SYS: u32 = 30_100_000;
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.systems.set_lazy_stargate_activation(true);
 
@@ -5393,7 +5393,7 @@ async fn zarzakh_toll_rejections_never_load_lazy_zarzakh_gh_1429() {
 
 #[tokio::test]
 async fn test_stargate_post_spawn_rollback_preserves_origin_modules_charges_and_cleans_dest_attacker() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -5746,7 +5746,7 @@ async fn stargate_jump_between_tidi_systems_reemits_rescaled_crimewatch_timers()
     use eve_server::services::combat_crimewatch::crimewatch_timers::emit_crimewatch_timer_notifications;
     use eve_server::services::serverops_cluster::set_system_tidi_factor;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -5940,7 +5940,7 @@ async fn stargate_jump_from_dilated_space_into_offset_anchored_1x_system_aligns_
     use eve_server::services::combat_crimewatch::crimewatch_timers::emit_crimewatch_timer_notifications;
     use eve_server::services::serverops_cluster::set_system_tidi_factor;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();
@@ -6042,7 +6042,7 @@ async fn stargate_jump_from_dilated_space_into_offset_anchored_1x_system_aligns_
 async fn stargate_jump_between_matching_offset_anchored_1x_systems_emits_no_rebase() {
     use eve_db::clock::FILETIME_TICKS_PER_SEC;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gate = pick_non_special_roundtrip_gate(&ctx);
     let kw = HashMap::new();

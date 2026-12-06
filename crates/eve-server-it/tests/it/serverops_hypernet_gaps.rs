@@ -44,7 +44,7 @@ fn get_balance(ctx: &ServerContext, char_id: i64) -> IskCents {
 
 #[tokio::test]
 async fn test_hypernet_mechanic_rng_multi_buyer_distribution() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_pilot_char(&ctx, 1101, "demo", "demo-secret", P1).await;
@@ -227,7 +227,7 @@ async fn test_hypernet_mechanic_rng_multi_buyer_distribution() {
 
 #[tokio::test]
 async fn test_hypernet_create_raffle_validation_and_hypercore_expiry() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_pilot_char(&ctx, 1103, "demo", "demo-secret", P1).await;
@@ -428,7 +428,7 @@ async fn test_hypernet_active_historic_prices_and_random_tickets() {
         "rpc:raffleProxy.GetActiveHistoricPrices",
         "rpc:raffleProxy.BuyRandomTickets",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.mechanic_rng.set_seed(Some(123456789));
 

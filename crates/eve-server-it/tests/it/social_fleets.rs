@@ -23,7 +23,7 @@ fn is_rowset(rep: &PyRep) -> bool {
 #[tokio::test]
 async fn test_so1_fleet_creation_hierarchy_broadcast_and_position_sharing() {
     // parity: rpc:charUnboundMgr.SelectCharacterID, rpc:fleetObjectHandler.GetFleetComposition
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Login Pilot 1 (Demo, char 90000001)
@@ -229,7 +229,7 @@ async fn test_so2_corporation_roles_applications_and_wallet_divisions() {
         "feat:corporation.roles",
         "feat:wallet.corp-divisions",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -540,7 +540,7 @@ async fn test_so2_corporation_roles_applications_and_wallet_divisions() {
 #[tokio::test]
 async fn test_so3_chat_channel_join_leave_local_population_and_broadcast() {
     // parity: rpc:XmppChatMgr.CreatePrivateChannel, rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut sess1 = SessionState::new(301);
@@ -688,7 +688,7 @@ async fn test_so3_chat_channel_join_leave_local_population_and_broadcast() {
 #[tokio::test]
 async fn test_so4_in_game_mail_lifecycle() {
     // parity: rpc:charUnboundMgr.SelectCharacterID, rpc:mailMgr.DeleteMail, rpc:mailMgr.GetBody, rpc:mailMgr.GetMailHeaders, rpc:mailMgr.MarkAsRead
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut sess1 = SessionState::new(401);
@@ -823,7 +823,7 @@ async fn test_so4_in_game_mail_lifecycle() {
 #[tokio::test]
 async fn test_so5_bookmarks_creation_entity_and_deletion() {
     // parity: rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut sess1 = SessionState::new(501);
@@ -938,7 +938,7 @@ async fn test_so5_bookmarks_creation_entity_and_deletion() {
 #[tokio::test]
 async fn test_so6_cosmic_signatures_generation_and_probing_math() {
     // parity: rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut sess = SessionState::new(601);
@@ -1119,7 +1119,7 @@ async fn test_so6_cosmic_signatures_generation_and_probing_math() {
 #[tokio::test]
 async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
     // parity: rpc:charUnboundMgr.SelectCharacterID, rpc:wormholeMgr.GetWormholePolarization, rpc:wormholeMgr.WormholeJump
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

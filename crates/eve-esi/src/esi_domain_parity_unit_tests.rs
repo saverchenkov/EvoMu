@@ -36,7 +36,8 @@ fn test_ctx() -> ServerContext {
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     };
-    ctx.with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ctx.with_service_layer_bundle(eve_server_economy::service_layer_bundle())
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {

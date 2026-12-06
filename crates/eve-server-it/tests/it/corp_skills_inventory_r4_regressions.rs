@@ -25,7 +25,7 @@ fn make_session(char_id: i64, corp_id: i64, station_id: Option<i64>, sys_id: u32
 
 #[tokio::test]
 async fn r4_176_180_181_183_ship_bay_passwords_alsc_locks_and_container_roles() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let station_id = 60_003_760_i64;
     let sys_id = 30_000_142_u32;
@@ -449,7 +449,7 @@ async fn r4_176_180_181_183_ship_bay_passwords_alsc_locks_and_container_roles() 
 
 #[tokio::test]
 async fn r4_177_178_179_182_184_185_186_187_skills_corp_ammo_agents_and_killcounter() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let station_id = 60_003_760_i64;
     let sys_id = 30_000_142_u32;

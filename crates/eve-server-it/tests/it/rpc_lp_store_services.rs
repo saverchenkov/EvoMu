@@ -61,7 +61,7 @@ async fn setup_pilot_session(ctx: &ServerContext) -> SessionState {
 
 #[tokio::test]
 async fn test_lp_store_offers_and_purchases() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -201,7 +201,7 @@ async fn test_lp_store_offers_and_purchases() {
     ctx.db.with_mut_snapshot(|snap| {
         let mut bals = HashMap::new();
         bals.insert(CALDARI_NAVY_CORP, 30_000);
-        eve_server::services::lp_store::save_corp_lp_balances(snap, player_corp_id, &bals);
+        eve_server_economy::services::lp_store::save_corp_lp_balances(snap, player_corp_id, &bals);
         if let Some(corp) = snap.corporations.get_mut(&player_corp_id) {
             corp.set_division_balance(1, IskCents::from_isk(100_000_000));
         } else {
@@ -410,7 +410,7 @@ async fn test_lp_wallet_balances_and_transfers() {
     // parity: rpc:LPSvc.TransferLPFromMyWalletToOtherCorp
     // parity: rpc:LPSvc.TransferLPFromMyCorpWalletToOtherCorp
     // parity: rpc:LPSvc.ExchangeConcordLP
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -441,7 +441,7 @@ async fn test_lp_wallet_balances_and_transfers() {
         }
         let mut bals = HashMap::new();
         bals.insert(CALDARI_NAVY_CORP, 50_000);
-        eve_server::services::lp_store::save_corp_lp_balances(snap, player_corp_id, &bals);
+        eve_server_economy::services::lp_store::save_corp_lp_balances(snap, player_corp_id, &bals);
     });
 
     // 1. GetAllMyCharacterWalletLPBalances
@@ -726,7 +726,7 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::lp_store::{
+use eve_server_economy::services::lp_store::{
     load_corp_lp_balances, save_corp_lp_balances, save_lp_store_offers, LPOffer,
 };
 use glam::DVec3;
@@ -768,7 +768,7 @@ async fn spawn_test_ship(
 async fn test_lp_store_mgr_gameplay() {
     // Exercises LPStoreMgr offer lookup, LP/ISK deduction, and required item trade-in.
     // Tests authentic LP/ISK deduction, required item trade-in consumption, and hangar delivery mechanics.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -1011,7 +1011,7 @@ async fn test_lp_store_mgr_gameplay() {
 #[tokio::test]
 async fn test_standing_mgr_npc_npc_standings() {
     // Inter-faction NPC standings sourced from Crucible 1.6 `repStandings.sql.gz` (plus V24 Triglavian/EDENCOM 500_026/500_027 -10.0).
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(4322);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -1057,7 +1057,7 @@ async fn test_standing_mgr_npc_npc_standings() {
 async fn test_shipcaster_and_starter_travel() {
     // Exercises starter and interstellar shipcaster jump validation and ball transfer.
     // Tests CanCharacterJump weapons timer and capital ship restrictions, proximity check, and ball transfer.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = SessionState::new(4323);
@@ -1412,7 +1412,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::lp_store::{
+use eve_server_economy::services::lp_store::{
     load_corp_lp_balances, register_lp_store_offer, save_corp_lp_balances, LPOffer,
 };
 use std::collections::HashMap;
@@ -1515,7 +1515,7 @@ async fn test_lp_store_offers_browsing_and_station_corp_resolution() {
         "rpc:LPStoreMgr.GetAvailableOffersFromCorp",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Negative path 1: unauthenticated session rejected
@@ -1661,7 +1661,7 @@ async fn test_lp_store_character_purchase_costs_standings_and_cargo_consumption(
         "feat:lp.lp-store-buy",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let ship_id = 95_000_002;
@@ -1911,7 +1911,7 @@ async fn test_lp_store_corporation_purchase_and_delivery() {
     // parity: rpc:LPStoreMgr.TakeOfferForCorporation
     eve_testkit::attest(&["rpc:LPStoreMgr.TakeOfferForCorporation"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let ship_id = 95_000_003;

@@ -11,7 +11,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TrainedSkillRecord, T
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::MAX_DISPLAY_QUALITY;
+use eve_server_economy::services::industry_pi::MAX_DISPLAY_QUALITY;
 use std::collections::HashMap;
 
 const JITA_STATION_ID: i64 = 60_003_760;
@@ -62,7 +62,7 @@ async fn rpc(
 async fn test_e4_industry_jobs_lifecycle_manufacturing_research_and_copying() {
     // parity: feat:industry.manufacturing, feat:industry.research-me, feat:industry.research-te, feat:industry.copying, plan:E-4
     eve_testkit::attest(&["feat:industry.manufacturing", "feat:industry.research-me", "feat:industry.research-te", "feat:industry.copying"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 401, "demo", "demo-secret", 90_000_001).await;
 
@@ -234,7 +234,7 @@ async fn test_e4_industry_jobs_lifecycle_manufacturing_research_and_copying() {
 async fn test_e5_planetary_interaction_lifecycle() {
     // parity: feat:pi.extractor-program, feat:pi.factory-cycles, feat:pi.routes
     eve_testkit::attest(&["feat:pi.extractor-program", "feat:pi.factory-cycles", "feat:pi.routes"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 501, "demo", "demo-secret", 90_000_001).await;
 
     let s1_ship_id = s1.ship_id.expect("s1 active ship");
@@ -352,11 +352,11 @@ async fn test_e5_planetary_interaction_lifecycle() {
 
     let p1_type: TypeId = 3645;
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, 90_000_001, JITA_PLANET_ID, 2);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, 90_000_001, JITA_PLANET_ID, 2);
         if let Some(pin) = net.pins.first_mut() {
             pin.contents.insert(p1_type, 40);
         }
-        eve_server::services::industry_pi::save_pi_network(snap, 90_000_001, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, 90_000_001, JITA_PLANET_ID, &net);
     });
 
     let route_res = rpc(
@@ -395,7 +395,7 @@ async fn test_e5_planetary_interaction_lifecycle() {
 async fn test_industry_blueprint_data_facilities_jobs() {
     // parity: feat:industry.blueprint-data, feat:industry.facilities, feat:industry.install-job
     eve_testkit::attest(&["feat:industry.blueprint-data", "feat:industry.facilities", "feat:industry.install-job"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 402, "demo", "demo-secret", 90_000_001).await;
 
@@ -853,7 +853,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
 async fn test_pi_colony_command_center_pins_and_links() {
     // parity: feat:pi.planet-info, feat:pi.command-center, feat:pi.colony-limit, feat:pi.place-pins, feat:pi.links
     eve_testkit::attest(&["feat:pi.planet-info", "feat:pi.command-center", "feat:pi.colony-limit", "feat:pi.place-pins", "feat:pi.links"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 502, "demo", "demo-secret", 90_000_001).await;
 
@@ -1409,11 +1409,11 @@ async fn test_pi_colony_command_center_pins_and_links() {
     assert_eq!(cap_err.code, "PinDoesNotExist");
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, 90_000_001, JITA_PLANET_ID, 5);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, 90_000_001, JITA_PLANET_ID, 5);
         if let Some(pin) = net.pins.first_mut() {
             pin.contents.insert(3645, 500);
         }
-        eve_server::services::industry_pi::save_pi_network(snap, 90_000_001, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, 90_000_001, JITA_PLANET_ID, &net);
         snap.skills.entry(90_000_001).or_default().insert(
             33467,
             TrainedSkillRecord { type_id: 33467, level: 4, skill_points: 135_765.0, },
@@ -1551,7 +1551,7 @@ fn dict_get<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
 
 #[tokio::test]
 async fn test_lookup_warable_corps_and_alliances_enforces_structure_eligibility() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
 
     let mut sess = SessionState::new(3101);
@@ -1685,7 +1685,7 @@ async fn test_lookup_warable_corps_and_alliances_enforces_structure_eligibility(
 
 #[tokio::test]
 async fn test_sov_structures_info_for_solar_system_filters_to_sov_structures() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
 
     let nullsec_sys = 30_000_201u32;
@@ -1755,7 +1755,7 @@ async fn test_sov_structures_info_for_solar_system_filters_to_sov_structures() {
 #[tokio::test]
 async fn test_esi_market_history_and_prices_driven_by_real_market_orders() {
     // parity: esi:GET /markets/prices
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.seed_demo_world_fixtures();
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -1882,7 +1882,7 @@ async fn test_esi_market_history_and_prices_driven_by_real_market_orders() {
 
 #[tokio::test]
 async fn test_esi_industry_facilities_and_jobs_driven_by_real_industry_rpcs() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.seed_demo_world_fixtures();
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();

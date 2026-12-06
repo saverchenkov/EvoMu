@@ -248,7 +248,7 @@ async fn bind_service_oid(ctx: &ServerContext, sess: &mut SessionState, service:
 async fn test_pve_agent_finder_and_conversation() {
     // parity: feat:pve.agent-finder, feat:pve.agent-conversation
     eve_testkit::attest(&["feat:pve.agent-finder", "feat:pve.agent-conversation"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2001, "demo", "demo-secret", char_id, false)
@@ -389,7 +389,7 @@ async fn test_pve_agent_finder_and_conversation() {
 async fn test_pve_mission_lifecycle_accept_tracker_complete_journal() {
     // parity: feat:pve.mission-accept, feat:pve.mission-journal, feat:pve.mission-tracker
     eve_testkit::attest(&["feat:pve.mission-accept", "feat:pve.mission-journal", "feat:pve.mission-tracker"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2002, "demo", "demo-secret", char_id, false)
@@ -531,7 +531,7 @@ async fn test_pve_mission_lifecycle_accept_tracker_complete_journal() {
 async fn test_pve_mission_decline_quit_and_expiration() {
     // parity: feat:pve.mission-decline, feat:pve.mission-quit, feat:pve.mission-expire
     eve_testkit::attest(&["feat:pve.mission-decline", "feat:pve.mission-quit", "feat:pve.mission-expire"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2003, "demo", "demo-secret", char_id, false)
@@ -705,7 +705,7 @@ async fn dock_pilot_at_station(
 
 #[tokio::test]
 async fn test_live_plan_e5_agent_missions_end_to_end() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 96_005_001_i64;
     ctx.db.provision_gm_account("e5pilot", "e5-secret", char_id, "E5 Mission Pilot");
@@ -1021,7 +1021,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
 
 #[tokio::test]
 async fn test_issue_766_agent_dialogue_v24_machonet_wire_contract() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2766, "demo", "demo-secret", char_id, false)
@@ -1154,7 +1154,7 @@ async fn test_mission_complete_lp_isk_formula_and_plan_e5_end_to_end() {
 
     use eve_server::services::mission_fixture::{self, MissionFixture};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 96_005_099_i64;
     ctx.db.provision_gm_account("e5rewards", "e5-rew-sec", char_id, "E5 Rewards Pilot");

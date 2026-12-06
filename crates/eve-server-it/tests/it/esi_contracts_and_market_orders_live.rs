@@ -165,7 +165,7 @@ async fn test_esi_live_contracts_character_corporation_and_public() {
         "feat:esi.contracts.public",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -405,7 +405,7 @@ async fn test_esi_live_market_orders_prices_and_structures() {
         "feat:esi.market.structure-orders",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     let router = EsiRouter::new(Arc::clone(&ctx));

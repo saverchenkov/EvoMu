@@ -255,7 +255,6 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
     //    (slash.SlashCmd & publicQaToolsServer.SlashCmd moved to `eve-server-social`).
     for (svc, method) in [
         ("sessionMgr", "EndAllGameSessions"),
-        ("contractProxy", "GM_ExpireContract"),
         ("timeControl", "AdvanceClock"),
         ("keeper", "GetLevelEditor"),
         ("dungeon", "DEGetDungeons"),
@@ -288,7 +287,7 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
     assert_eq!(player_can_give, PyRep::Bool(false));
 
     // ROLE_QA passes core QA gates (`publicQaToolsServer`, `serviceGatewayMgr.qa_*`),
-    // while DENIED on GM-only `sessionMgr`, `contractProxy.GM_ExpireContract`, `keeper.GetLevelEditor`, and `dungeon.DEGet*`!
+    // while DENIED on GM-only `sessionMgr`, `keeper.GetLevelEditor`, and `dungeon.DEGet*`!
     let mut qa_sess = make_authed_session(103, 1, char_id, ROLE_QA);
     let qa_hijack = ctx
         .dispatch_rpc(&mut qa_sess, "serviceGatewayMgr", None, "qa_is_hijack_mode_enabled", &[], &kw, None)
@@ -302,7 +301,6 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
     assert_eq!(qa_tools_res, PyRep::Bool(true));
     for (svc, method) in [
         ("sessionMgr", "EndAllGameSessions"),
-        ("contractProxy", "GM_ExpireContract"),
         ("keeper", "GetLevelEditor"),
         ("dungeon", "DEGetDungeons"),
     ] {
@@ -747,117 +745,43 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     sess_a.live_notify_listener = false;
     ctx.dispatch_rpc(
         &mut sess_a,
-        "account",
+        "charFittingMgr",
         None,
-        "GiveCash",
+        "SaveFitting",
         &[
-            PyRep::Integer(char_b),
-            PyRep::Real(500.0),
+            PyRep::String("PreSeqFit1".into()),
+            PyRep::Integer(587),
             PyRep::String("seq-filter".into()),
+            PyRep::List(vec![]),
         ],
         &kw,
         None,
     )
     .await
-    .expect("account.GiveCash 500");
+    .expect("charFittingMgr.SaveFitting 1");
     let pushed = sess_a.drain_notifications();
-    assert_eq!(pushed.len(), 1, "expected only 1 post-pre_seq notification, got {pushed:?}");
-    assert_eq!(pushed[0].0, "OnAccountChange");
+    assert_eq!(pushed.len(), 2, "expected only 2 post-pre_seq notifications, got {pushed:?}");
+    assert_eq!(pushed[0].0, "OnFittingsUpdated");
+    assert_eq!(pushed[1].0, "OnFittingAdded");
 
     sess_a.live_notify_listener = true;
     ctx.dispatch_rpc(
         &mut sess_a,
-        "account",
+        "charFittingMgr",
         None,
-        "GiveCash",
+        "SaveFitting",
         &[
-            PyRep::Integer(char_b),
-            PyRep::Real(250.0),
+            PyRep::String("PreSeqFit2".into()),
+            PyRep::Integer(587),
             PyRep::String("seq-live".into()),
+            PyRep::List(vec![]),
         ],
         &kw,
         None,
     )
     .await
-    .expect("account.GiveCash 250 with live_notify_listener");
+    .expect("charFittingMgr.SaveFitting 2 with live_notify_listener");
     assert!(sess_a.drain_notifications().is_empty());
-
-    // 3. machoNet:26000 marketProxy caching gate (L357-358):
-    //    `marketProxy.GetOrders` / `GetPlexOrders` wrapped in V24 CachedMethodCallResult,
-    //    while `marketProxy.StartupCheck` and `account.GetEntryTypes` are NOT wrapped.
-    let orders_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "marketProxy",
-            None,
-            "GetOrders",
-            &[PyRep::Integer(34)],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("marketProxy.GetOrders");
-    assert!(matches!(
-        &orders_rep,
-        PyRep::Object { type_name, .. }
-            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-    ));
-
-    let plex_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "marketProxy",
-            None,
-            "GetPlexOrders",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("marketProxy.GetPlexOrders");
-    assert!(matches!(
-        &plex_rep,
-        PyRep::Object { type_name, .. }
-            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-    ));
-
-    let startup_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "marketProxy",
-            None,
-            "StartupCheck",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("marketProxy.StartupCheck");
-    assert!(!matches!(
-        &startup_rep,
-        PyRep::Object { type_name, .. }
-            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-                || type_name == "objectCaching.CachedMethodCallResult"
-    ));
-
-    let entry_types_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "account",
-            None,
-            "GetEntryTypes",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("account.GetEntryTypes");
-    assert!(!matches!(
-        &entry_types_rep,
-        PyRep::Object { type_name, .. }
-            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-                || type_name == "objectCaching.CachedMethodCallResult"
-    ));
 
     // 4. SQLite commit failure drops post-pre_seq notifications and retains <= pre_seq notifications (L213)
     let nanos = std::time::SystemTime::now()
@@ -878,7 +802,6 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     let wal_ctx = ServerContext::with_sde_and_repository(Arc::clone(&ctx.sde), Arc::new(wal_repo));
     let ch_seed = ctx.db.get_character(char_a).unwrap();
     let ch_b_seed = ctx.db.get_character(char_b).unwrap();
-    let initial_bal = ch_seed.balance;
     let wal_uid = ch_seed.user_id;
     let wal_acct = ctx.db.with_snapshot(|s| s.accounts.values().find(|a| a.user_id == wal_uid).cloned());
     wal_ctx.db.with_mut_snapshot(|snap| {
@@ -905,13 +828,14 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     let wal_err = wal_ctx
         .dispatch_rpc(
             &mut wal_sess,
-            "account",
+            "charFittingMgr",
             None,
-            "GiveCash",
+            "SaveFitting",
             &[
-                PyRep::Integer(char_b),
-                PyRep::Real(999.0),
+                PyRep::String("WalFit".into()),
+                PyRep::Integer(587),
                 PyRep::String("wal".into()),
+                PyRep::List(vec![]),
             ],
             &kw,
             None,
@@ -919,10 +843,7 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
         .await
         .unwrap_err();
     assert_eq!(wal_err.code, "PersistenceFailure");
-    assert_eq!(
-        wal_ctx.db.with_snapshot(|s| s.characters[&char_a].balance),
-        initial_bal
-    );
+    assert!(wal_ctx.db.with_snapshot(|s| s.saved_fittings.is_empty()));
     let retained = wal_ctx.pending_notifications.read().unwrap();
     let evs: Vec<&str> = retained
         .get(&char_a)

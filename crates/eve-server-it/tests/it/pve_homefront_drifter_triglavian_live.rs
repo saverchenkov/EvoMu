@@ -19,7 +19,7 @@ use eve_server::services::pve_special_sites::{
 #[tokio::test]
 async fn test_homefront_operations_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ensure_special_sites_spawned(&ctx).await;
 
@@ -270,7 +270,7 @@ async fn test_homefront_operations_live() {
 #[tokio::test]
 async fn test_drifter_hives_exploration_and_loot_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ensure_special_sites_spawned(&ctx).await;
 
@@ -425,7 +425,7 @@ async fn test_drifter_hives_exploration_and_loot_live() {
 #[tokio::test]
 async fn test_triglavian_edencom_sites_and_standings_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ensure_special_sites_spawned(&ctx).await;
 
@@ -525,7 +525,7 @@ async fn test_triglavian_edencom_sites_and_standings_live() {
 #[tokio::test]
 async fn test_npc_npc_standings_table_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
 
     // 1. Unauthenticated call must fail

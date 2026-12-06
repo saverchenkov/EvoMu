@@ -126,7 +126,7 @@ async fn test_authentic_freelance_pirate_stargate() {
         "quasar:eveProto/generated/eve_public/stargate/lock/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let zarzakh_sys = ZARZAKH;
     let mut sess = build_sess(60_001, 90_000_021, 98_000_001, zarzakh_sys);
@@ -363,7 +363,7 @@ async fn test_authentic_freelance_pirate_stargate() {
 
 #[tokio::test]
 async fn test_mercenary_den_activities_and_evolution_state_backed() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = ctx
         .sde
@@ -531,7 +531,7 @@ async fn test_mercenary_den_activities_and_evolution_state_backed() {
 
 #[tokio::test]
 async fn test_skyhook_admin_auth_window_and_star_resources() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (sys_id, skyhook_id) = (30_000_142u32, 1_000_000_050i64);
     let mut s = legal_sess(&ctx, 60_006, PILOT, 98_000_001, sys_id, eve_db::corp_roles::ROLE_DIRECTOR);

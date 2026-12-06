@@ -448,9 +448,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         .find(|t| t.group_id == 340)
         .expect("secure container type")
         .type_id;
-    let planet_id = 40_000_006i64;
-    let poco_id = 880_200i64;
-    let spaceport_pin_id = 880_201i64;
     ctx.db.with_mut_snapshot(|s| {
         s.items.insert(
             880_102,
@@ -477,86 +474,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
                 quantity: 1,
                 singleton: true,
                 version: 1,
-                ..Default::default()
-            },
-        );
-        s.planetary_colonies.insert(
-            (char_id, planet_id),
-            eve_db::PlanetaryColonyRecord {
-                planet_id,
-                owner_id: char_id,
-                solar_system_id: 30_000_142,
-                command_center_level: 1,
-                pins_count: 1,
-                extracted_commodities: HashMap::new(),
-                last_extracted_unix: 1_775_400_000,
-            },
-        );
-        let pi_note_id = {
-            let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
-                ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
-            -((mixed as i64).max(1) + 3_000_000_000_000)
-        };
-        let net_json = serde_json::json!({
-            "pins": [{
-                "pin_id": spaceport_pin_id,
-                "type_id": 2256u32,
-                "latitude": 0.1_f64,
-                "longitude": 0.1_f64,
-                "schematic_id": null,
-                "cpu_usage": 0.0_f64,
-                "pg_usage": 0.0_f64,
-                "contents": { "2268": 10u64 }
-            }],
-            "links": [],
-            "routes": [],
-            "cpu_used": 0.0_f64,
-            "cpu_max": 5_000.0_f64,
-            "pg_used": 0.0_f64,
-            "pg_max": 9_000.0_f64
-        })
-        .to_string();
-        s.owner_notes.insert(
-            pi_note_id,
-            eve_db::OwnerNoteRecord {
-                note_id: pi_note_id,
-                character_id: -1,
-                item_id: planet_id,
-                label: format!("pi_net:{char_id}:{planet_id}"),
-                note: net_json,
-                timestamp_unix: 0,
-            },
-        );
-        s.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            eve_db::PlanetaryColonyLayoutRecord {
-                pins: vec![eve_db::PlanetaryPinRecord {
-                    pin_id: spaceport_pin_id,
-                    type_id: 2256,
-                    latitude: 0.1,
-                    longitude: 0.1,
-                    schematic_id: None,
-                    install_time_unix: None,
-                    expiry_time_unix: None,
-                    last_cycle_start_unix: None,
-                    contents: vec![eve_db::PlanetaryPinContentRecord {
-                        type_id: 2268,
-                        amount: 10,
-                    }],
-                }],
-                links: Vec::new(),
-                routes: Vec::new(),
-            },
-        );
-        s.structures.insert(
-            poco_id,
-            eve_db::UpwellStructureRecord {
-                structure_id: poco_id,
-                type_id: 2233,
-                owner_corp_id: sess.corporation_id.unwrap_or(1_000_009),
-                solar_system_id: 30_000_142,
-                name: format!("Orbital:{planet_id}"),
-                state: "ShieldVulnerable".into(),
                 ..Default::default()
             },
         );
@@ -591,28 +508,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         .expect("handler matched");
         assert!(res.is_ok(), "{svc}.{method} failed: {:?}", res);
     }
-
-    let pi_res = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "invbroker",
-            None,
-            "ImportExportWithPlanet",
-            &[
-                PyRep::Integer(poco_id),
-                PyRep::Integer(spaceport_pin_id),
-                PyRep::Dict(Vec::new()),
-                PyRep::Dict(vec![(PyRep::Integer(2268), PyRep::Integer(2))]),
-            ],
-            &kw,
-            None,
-        )
-        .await;
-    assert!(
-        pi_res.is_ok(),
-        "invbroker.ImportExportWithPlanet failed: {:?}",
-        pi_res
-    );
 
     let bound_cont = BoundObjectEntry {
         object_id: 880_103,

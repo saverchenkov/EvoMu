@@ -33,16 +33,16 @@ pub(crate) fn shared_demo_snapshot() -> eve_db::WorldStateSnapshot {
 pub(crate) fn fast_demo_ctx() -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = shared_demo_snapshot());
-    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 pub(crate) fn fast_with_repo(db: Arc<eve_db::WorldRepository>) -> ServerContext {
-    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 pub(crate) fn fast_from_sqlite(path: impl AsRef<std::path::Path>) -> Result<ServerContext, String> {
     let db = Arc::new(eve_db::WorldRepository::open_sqlite(path)?);
-    Ok(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
+    Ok(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
 }
 
 const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -1832,7 +1832,7 @@ async fn test_esi6_industry_and_mining_routes() {
                 .insert(iid, make_item(iid, tid, corp_id, struct_id, flag, 1, true));
             snap.module_online_states.insert(iid, true);
         }
-        eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes(
+        eve_server_economy::services::industry_pi::industry_facilities_bps::save_facility_taxes(
             snap,
             struct_id,
             &std::collections::HashMap::from([(1_u8, 0.08)]),
@@ -2066,11 +2066,11 @@ async fn test_esi6_industry_and_mining_routes() {
 
     // Updating the structure's configured facility tax is reflected in /industry/facilities
     ctx.db.with_mut_snapshot(|snap| {
-        let mut taxes = eve_server::services::industry_pi::industry_facilities_bps::load_facility_taxes(
+        let mut taxes = eve_server_economy::services::industry_pi::industry_facilities_bps::load_facility_taxes(
             snap, struct_id,
         );
         taxes.insert(1, 0.035);
-        eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes(
+        eve_server_economy::services::industry_pi::industry_facilities_bps::save_facility_taxes(
             snap, struct_id, &taxes,
         );
     });
@@ -3602,7 +3602,7 @@ pub(crate) mod esi6_industry_mining_routes {
                     .insert(iid, make_item(iid, tid, corp_id, struct_id, flag, 1, true));
                 snap.module_online_states.insert(iid, true);
             }
-            eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes(
+            eve_server_economy::services::industry_pi::industry_facilities_bps::save_facility_taxes(
                 snap,
                 struct_id,
                 &std::collections::HashMap::from([(1_u8, 0.08)]),
@@ -3814,11 +3814,11 @@ pub(crate) mod esi6_industry_mining_routes {
 
         // Updating the structure's configured facility tax is reflected in /industry/facilities
         ctx.db.with_mut_snapshot(|snap| {
-            let mut taxes = eve_server::services::industry_pi::industry_facilities_bps::load_facility_taxes(
+            let mut taxes = eve_server_economy::services::industry_pi::industry_facilities_bps::load_facility_taxes(
                 snap, struct_id,
             );
             taxes.insert(1, 0.035);
-            eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes(
+            eve_server_economy::services::industry_pi::industry_facilities_bps::save_facility_taxes(
                 snap, struct_id, &taxes,
             );
         });
@@ -6026,7 +6026,7 @@ pub(crate) mod esi_char_public_contracts_live {
     use eve_proto::PyRep;
     use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
     use eve_server::router::ServerContext;
-    use eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes;
+    use eve_server_economy::services::industry_pi::industry_facilities_bps::save_facility_taxes;
     use std::collections::HashMap;
     use std::sync::Arc;
 

@@ -45,7 +45,7 @@ const GAS_LAUNCHPAD_TYPE_ID: TypeId = 2543;
 
 fn open_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }

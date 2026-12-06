@@ -15,12 +15,12 @@ use std::sync::Arc;
 fn fresh_ctx() -> ServerContext {
     static BASE: std::sync::OnceLock<(Arc<eve_sde::SdeRegistry>, eve_db::WorldStateSnapshot)> = std::sync::OnceLock::new();
     let (sde, base_snap) = BASE.get_or_init(|| {
-        let base_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let base_ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         (base_ctx.sde.clone(), base_ctx.db.with_snapshot(Clone::clone))
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     ctx
 }

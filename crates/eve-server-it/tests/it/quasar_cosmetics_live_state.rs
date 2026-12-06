@@ -74,7 +74,7 @@ async fn entitlement_notices_follow_delivery_and_redemption() {
         "feat:quasar.assetholding",
         "quasar:eveProto/generated/eve_public/assetholding/entitlement/api/notices_pb2.pyj",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut gm = crate::common::gateway_session(&ctx, 61_001, 90_000_001, Some(CORP as i64), true);
     let mut holder = player(&ctx, 61_002, 90_000_002, CORP, 0);
@@ -222,7 +222,7 @@ async fn entitlement_notices_follow_delivery_and_redemption() {
 #[tokio::test]
 async fn ship_logos_and_skin_state_follow_owned_ships() {
     // parity: quasar:eveProto/generated/eve_public/cosmetic/ship/logo/logo_pb2.pyj, quasar:eveProto/generated/eve_public/cosmetic/ship/api/request_pb2.pyj, quasar:eveProto/generated/eve_public/cosmetic/ship/api/notice_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw: HashMap<String, PyRep> = HashMap::new();
     crate::common::grant_legal_active_ship_skills(&ctx, 90_000_001);
@@ -306,7 +306,7 @@ async fn ship_logos_and_skin_state_follow_owned_ships() {
 #[tokio::test]
 async fn corporation_palette_requires_editor_roles() {
     // parity: quasar:eveProto/generated/eve_public/cosmetic/corporation/palette/api/requests_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|s| {
         eve_testkit::legal_fixture::seed_legal_corp_member_in_snap(
@@ -362,7 +362,7 @@ async fn structure_paintwork_follows_license_issue_and_revoke() {
         "quasar:eveProto/generated/eve_public/cosmetic/structure/paintwork/api/admin/admin_pb2.pyj",
         "quasar:eveProto/generated/eve_public/cosmetic/structure/paintwork/license/api/api_pb2.pyj",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let system = 30_000_142u32;
     let structure = 1_031_000_000_001i64;
@@ -552,7 +552,7 @@ fn decode_response(rsp: &eve_proto::quasar::EvePublicResponse) -> WireMessage {
 
 #[tokio::test]
 async fn test_seasons_manager_endpoints_and_selection() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = select_character(&ctx, 65_001, PILOT_1, "demo", "demo-secret").await;
     let empty_kw = HashMap::new();
@@ -629,7 +629,7 @@ async fn test_cosmetics_apparel_broadcast_and_emblems() {
         "feat:cosmetics.ship-emblems",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 
@@ -802,7 +802,7 @@ async fn test_cosmetics_apparel_broadcast_and_emblems() {
 
 #[tokio::test]
 async fn test_cosmetics_skinr_designer_and_paragon_market() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let seller_cid = 90_000_821u32;
     let buyer_cid = 90_000_822u32;

@@ -218,7 +218,7 @@ async fn send_quasar(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_xmpp_chat_acl_moderation_mute_rate_limit_cspa_and_prefs() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_char(&ctx, 64_101, "demo", "demo-secret", PILOT_1).await;
@@ -1140,7 +1140,7 @@ async fn test_xmpp_chat_acl_moderation_mute_rate_limit_cspa_and_prefs() {
 async fn test_quasar_local_chat_presence_and_wormhole_delayed_mode() {
     use eve_server::services::quasar_social_chat as qchat;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_char(&ctx, 64_201, "demo", "demo-secret", PILOT_1).await;
@@ -1402,7 +1402,7 @@ async fn test_quasar_local_chat_presence_and_wormhole_delayed_mode() {
 async fn test_notify_emitters_character_and_batch3_gm_slash_cmds() {
     use eve_server::services::notify_emitters_character_services as ne;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_char(&ctx, 64_301, "demo", "demo-secret", PILOT_1).await;
@@ -1582,7 +1582,7 @@ async fn test_petitioner_ingamereport_and_bug_reporting_edge_paths() {
     };
     use eve_server::services::ingamereport_ops;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut p1 = login_char(&ctx, 64_401, "demo", "demo-secret", PILOT_1).await;
@@ -1949,7 +1949,7 @@ async fn test_petitioner_ingamereport_and_bug_reporting_edge_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_lookup_bannedwords_search_and_account_user_svc() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut p1 = login_char(&ctx, 64_501, "demo", "demo-secret", PILOT_1).await;
@@ -2178,7 +2178,7 @@ async fn test_tourney_arena_return_ops_and_anomaly_emitters() {
     use eve_server::services::notify_emitters_channel_events as nce;
     use eve_server::services::notify_emitters_tournaments_anomalies as nta;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut p1 = login_char(&ctx, 64_601, "demo", "demo-secret", PILOT_1).await;
@@ -2443,9 +2443,9 @@ async fn test_tourney_arena_return_ops_and_anomaly_emitters() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_hypernet_raffle_validation_filters_and_expiry() {
-    use eve_server::services::hypernet_raffle_ops::{compute_required_hypercores, sweep_expired_raffles};
+    use eve_server_economy::services::hypernet_raffle_ops::{compute_required_hypercores, sweep_expired_raffles};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut p1 = login_char(&ctx, 64_701, "demo", "demo-secret", PILOT_1).await;
@@ -2718,7 +2718,7 @@ async fn test_quasar_inventory_cosmetics_and_map_service_heatmap() {
         ship_emblem_license_spec,
     };
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut p1 = login_char(&ctx, 64_801, "demo", "demo-secret", PILOT_1).await;

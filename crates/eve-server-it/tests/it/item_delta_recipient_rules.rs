@@ -54,7 +54,7 @@ fn paused_ctx_with_sde(sde: Arc<SdeRegistry>) -> ServerContext {
     let ctx = ServerContext::with_sde_and_repository(
         sde,
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx
 }

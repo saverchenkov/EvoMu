@@ -465,9 +465,9 @@ mod tests {
         let bal_out = dispatch_call_on_wire(
             &ctx,
             &mut oneshot_sess,
-            "account",
+            "charFittingMgr",
             None,
-            "GetCashBalance",
+            "GetFittings",
             &[],
             &kw,
         )

@@ -20,7 +20,7 @@ fn is_rowset(rep: &PyRep) -> bool {
 #[tokio::test]
 async fn test_calendar_alliance_events_and_participant_management() {
     // parity: rpc:calendarMgr.CreateAllianceEvent, rpc:calendarMgr.EditAllianceEvent, rpc:calendarMgr.UpdateEventParticipants
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -404,7 +404,7 @@ async fn test_calendar_alliance_events_and_participant_management() {
 #[tokio::test]
 async fn test_notification_manager_group_lifecycle_and_emission() {
     // parity: rpc:notificationMgr.DeleteAllNotifications, rpc:notificationMgr.DeleteGroupNotifications, rpc:notificationMgr.LogNotificationInteraction, rpc:notificationMgr.MarkAllAsProcessed, rpc:notificationMgr.MarkAsProcessed, rpc:notificationMgr.MarkGroupAsProcessed, notify:OnNotificationReceived, notify:OnNotificationDeleted
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -485,7 +485,7 @@ async fn test_notification_manager_group_lifecycle_and_emission() {
 #[tokio::test]
 async fn test_online_status_service_queries() {
     // parity: rpc:onlineStatus.GetInitialState, rpc:onlineStatus.GetOnlineStatus
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

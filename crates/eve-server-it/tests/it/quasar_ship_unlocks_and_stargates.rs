@@ -234,7 +234,7 @@ fn decode_nested_id(fields: &[(u32, RawField)], field_num: u32) -> Option<u64> {
 #[tokio::test]
 async fn test_quasar_b2_ship_unlock_and_starterspace_caster() {
     // parity: quasar:eveProto/generated/eve/ship/api/requests_pb2.pyj, quasar:eveProto/generated/eve/starterspace/api/requests_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_quasar_b2_fixtures(&ctx);
     let mut sess = make_session(1, 1001, 2_112_000_001, 98_000_001);
 
@@ -315,7 +315,7 @@ async fn test_quasar_b2_ship_unlock_and_starterspace_caster() {
 #[tokio::test]
 async fn test_quasar_b2_structure_star_resources_and_space_tags() {
     // parity: quasar:eveProto/generated/eve/structure/api/requests_pb2.pyj, quasar:eveProto/generated/eve/space/tag/api/admin/requests_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_quasar_b2_fixtures(&ctx);
     let mut sess = make_session(2, 1002, 2_112_000_002, 98_000_001);
 
@@ -421,7 +421,7 @@ async fn test_quasar_b2_structure_star_resources_and_space_tags() {
 #[tokio::test]
 async fn test_quasar_b2_stargate_locks_and_delete_command() {
     // parity: quasar:eveProto/generated/eve/stargate/lock/api/requests_pb2.pyj, quasar:eveProto/generated/eve/stargate/lock/api/commands_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_quasar_b2_fixtures(&ctx);
     let mut sess = make_session(3, 1003, 2_112_000_001, 98_000_001);
 
@@ -590,7 +590,7 @@ async fn test_quasar_b2_stargate_locks_and_delete_command() {
 #[tokio::test]
 async fn test_quasar_b2_sovereignty_claims_adm_and_resources() {
     // parity: quasar:eveProto/generated/eve/sovereignty/api/requests_pb2.pyj, quasar:eveProto/generated/eve/sovereignty/activitydefensemodifier/api/requests_pb2.pyj
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_quasar_b2_fixtures(&ctx);
     let mut sess = make_session(4, 1004, 2_112_000_004, 98_000_001);
 

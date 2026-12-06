@@ -125,7 +125,7 @@ async fn move_pilot_to(ctx: &ServerContext, p: &mut LivePilot, pos: DVec3) {
 // ============================================================================
 #[tokio::test]
 async fn test_live_pve_hacking_node_types_and_self_repair_mechanics() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -373,7 +373,7 @@ async fn test_live_pve_hacking_node_types_and_self_repair_mechanics() {
 // ============================================================================
 #[tokio::test]
 async fn test_live_pve_hacking_failure_outcomes_and_ghost_detonation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

@@ -42,7 +42,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_char_skill_queue_prerequisites_and_alpha_caps() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let mut sess = setup_pilot(&ctx, 51_101, char_id).await;
@@ -176,7 +176,7 @@ async fn test_char_skill_injection_and_extraction_invariants() {
         "feat:skills.skill-extractor",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let mut sess = setup_pilot(&ctx, 51_102, char_id).await;
@@ -590,7 +590,7 @@ async fn test_jump_clone_destruction_and_state_invariants() {
         "feat:clones.jump-clone-destroy",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let mut sess = setup_pilot(&ctx, 51_103, char_id).await;

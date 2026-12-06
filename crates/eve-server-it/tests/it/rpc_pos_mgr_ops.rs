@@ -126,7 +126,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_pos_mgr_control_and_permissions() {
     // parity: rpc:posMgr.AssumeStructureControl, rpc:posMgr.RelinquishStructureControl, rpc:posMgr.GetStarbasePermissions, rpc:posMgr.SetStarbasePermissions, rpc:posMgr.GetTowerNotificationSettings, rpc:posMgr.SetTowerNotifications, rpc:posMgr.GetTowerSentrySettings, rpc:posMgr.SetTowerSentrySettings
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let corp_id = 98_000_170_i64;
@@ -396,7 +396,7 @@ async fn test_pos_mgr_control_and_permissions() {
 #[tokio::test]
 async fn test_pos_mgr_moon_silo_and_orbital() {
     // parity: rpc:posMgr.SetTowerPassword, rpc:posMgr.GetConsumptionFactor, rpc:posMgr.GetSiloCapacityByItemID, rpc:posMgr.LinkResourceForTower, rpc:posMgr.ChangeStructureProvisionType, rpc:posMgr.UnanchorOrbital
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let corp_id = 98_000_170_i64;
@@ -723,7 +723,7 @@ async fn test_pos_mgr_moon_silo_and_orbital() {
 #[tokio::test]
 async fn test_pos_mgr_towers_moon_cycle_and_target_obo() {
     // parity: rpc:posMgr.GetControlTowers, rpc:posMgr.GetMoonForTower, notify:OnTargetOBO, feat:removed.pos-towers
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let corp_id = 98_000_170_i64;
@@ -1007,7 +1007,7 @@ async fn test_pos_mgr_unanchor_orbital_e2e_lifecycle_and_security() {
     const RANCER_SYS: u32 = 30_002_718;
     const GANTRY_TYPE_ID: u32 = 3962;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let planet = ctx
@@ -1552,7 +1552,7 @@ async fn test_pos_mgr_unanchor_orbital_e2e_lifecycle_and_security() {
             !snap.structures.contains_key(&gantry_id),
             "unanchored gantry structure record must be removed from snap.structures"
         );
-        let note_id = eve_server::services::industry_pi::orbital_settings_note_id(gantry_id);
+        let note_id = eve_server_economy::services::industry_pi::orbital_settings_note_id(gantry_id);
         assert!(!snap.owner_notes.contains_key(&note_id));
         let it = snap.items.get(&gantry_id).expect("unanchored item");
         assert_eq!(it.location_id, ship_id);
@@ -1800,7 +1800,7 @@ async fn test_pos_mgr_anchor_orbital_stacked_and_locked_gantry() {
     const RANCER_SYS: u32 = 30_002_718;
     const GANTRY_TYPE_ID: u32 = 3962;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let planet = ctx
@@ -2022,14 +2022,14 @@ async fn test_pos_mgr_anchor_orbital_stacked_and_locked_gantry() {
 
 #[tokio::test]
 async fn test_pos_mgr_unanchor_orbital_clears_war_directory_search_clearance_and_pi() {
-    use eve_server::services::industry_pi::pi_helpers::resolve_orbital_and_planet;
+    use eve_server_economy::services::industry_pi::pi_helpers::resolve_orbital_and_planet;
     use eve_server::services::station_structure::structure_lifecycle::is_in_space_structure_state;
 
     const RANCER_SYS: u32 = 30_002_718;
     const PERIMETER_SYS: u32 = 30_000_144;
     const ASTRAHUS_TYPE_ID: u32 = 35_832;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let celestials = ctx.sde.celestials_in_system(RANCER_SYS);

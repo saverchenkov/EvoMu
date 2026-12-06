@@ -73,7 +73,7 @@ fn grant_skills(ctx: &ServerContext, char_id: i64, skills: &[(u32, u8)]) {
 async fn test_dg4_module_cycle_capacitor_and_shield_booster() {
     // parity: plan:DG-4, feat:dogma.capacitor-recharge, feat:dogma.capacitor-stable, feat:modules.shield-booster, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:dogma.capacitor-recharge", "feat:dogma.capacitor-stable", "feat:modules.shield-booster"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4101);
@@ -272,7 +272,7 @@ async fn test_dg4_module_cycle_capacitor_and_shield_booster() {
 async fn test_dg4_overheat_heat_damage_and_reactivation_delay() {
     // parity: plan:DG-4, feat:fitting.overheat, feat:dogma.reactivation-delay, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:fitting.overheat", "feat:dogma.reactivation-delay"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4102);
@@ -469,7 +469,7 @@ async fn test_dg4_overheat_heat_damage_and_reactivation_delay() {
 async fn test_c1_c2_turret_tracking_missiles_and_damage_pipeline() {
     // parity: plan:C-1, plan:C-2, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["plan:C-1", "plan:C-2"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4101);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

@@ -73,7 +73,7 @@ async fn test_ship_clone_vat_bookmarks_standings_agents_and_item_locking_notific
         "notify:OnLockedItemChange",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 7611, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 7612, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("bystander6", "bystander6-secret");
@@ -307,7 +307,7 @@ async fn test_shared_bookmarks_folder_updated_v24_canonical_variants_and_contrac
     use eve_testkit::client_contract::{validate_notification_contract, ClientContractRatchet};
     use std::collections::HashSet;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 7621, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 7622, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("bystander7i", "bystander7i-secret");
@@ -775,7 +775,7 @@ const ERR_CHALLENGE_ALREADY_CLAIMED: &str = "ChallengeAlreadyClaimed";
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }
@@ -1260,8 +1260,8 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::{service_roles::ROLE_GM_DEFAULT, SessionState};
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::hypernet_raffle_ops::{sweep_expired_raffles, HYPERCORE_TYPE_ID};
-use eve_server::services::market_contracts::PLEX_TYPE_ID;
+use eve_server_economy::services::hypernet_raffle_ops::{sweep_expired_raffles, HYPERCORE_TYPE_ID};
+use eve_server_economy::services::market_contracts::PLEX_TYPE_ID;
 use std::collections::HashMap;
 
 const PILOT_A: i64 = 90_000_001;
@@ -1271,7 +1271,7 @@ const JITA_STATION: i64 = 60_003_760;
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx.set_mechanic_rng_seed(Some(77));
     ctx
@@ -1821,7 +1821,7 @@ const SYS_JITA: u32 = 30_000_142;
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }
@@ -2115,7 +2115,7 @@ const JITA_STATION: i64 = 60_003_760;
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx.set_mechanic_rng_seed(Some(42));
     ctx
@@ -2778,7 +2778,7 @@ const SYS_JITA: u32 = 30_000_142;
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx.set_mechanic_rng_seed(Some(42));
     ctx
@@ -3455,7 +3455,7 @@ async fn test_skills_implants_boosters_respec_clones_and_insurance_notifications
         "notify:OnShipInsured",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = select(&ctx, 7601, "demo", "demo-secret", P1).await;
     let _s2 = select(&ctx, 7602, "other", "other-secret", P2).await;
@@ -3710,7 +3710,7 @@ async fn test_wallet_bills_lp_trade_market_and_industry_notifications() {
         "notify:OnIndustryJob",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 7621, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 7622, "other", "other-secret", P2).await;
 
@@ -3948,7 +3948,7 @@ async fn test_blueprints_and_contracts_notifications() {
         "notify:OnContractBuyout",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 7631, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 7632, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("bidder6", "bidder6-secret");

@@ -13,7 +13,7 @@ async fn test_phase_0_s1_reprocessing_sde_materials_and_remainders() {
     eve_testkit::attest(&["plan:S-1"]);
     use eve_db::{InventoryFlag, InventoryItemRecord};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(901);
     ctx.dispatch_rpc(
@@ -332,7 +332,7 @@ async fn test_blueprint_manager_get_blueprint_data_by_owner_market_research_copy
     // parity: rpc:blueprintManager.GetBlueprintDataByOwner
     eve_testkit::attest(&["rpc:blueprintManager.GetBlueprintDataByOwner"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(902);

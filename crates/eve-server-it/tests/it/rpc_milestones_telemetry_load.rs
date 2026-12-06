@@ -33,7 +33,7 @@ fn make_test_ball(id: i64, type_id: u32, pos: glam::DVec3) -> eve_destiny::Ball 
 // parity: rpc:monolithTaskTrackerMgr.UpdateClientAchievmentsAndCounters
 // parity: rpc:fighterMgr.CmdScoopAbandonedFighterFromSpace
 async fn test_milestones_task_tracker_and_fighters() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(29_101);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -361,7 +361,7 @@ async fn test_milestones_task_tracker_and_fighters() {
 // parity: rpc:devIndexManager.GetAllDevelopmentIndices
 // parity: rpc:epicArcStatus.AgentHasEpicMissionsForCharacter
 async fn test_rewards_sov_and_epic_arc_status() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(29_102);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -406,7 +406,7 @@ async fn test_rewards_sov_and_epic_arc_status() {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.loyalty_points.insert(test_corp_id, 25_000);
         }
-        eve_server::services::lp_store::record_lp_reward_log(
+        eve_server_economy::services::lp_store::record_lp_reward_log(
             snap,
             char_id,
             test_corp_id,
@@ -583,7 +583,7 @@ async fn test_rewards_sov_and_epic_arc_status() {
 
 #[tokio::test]
 async fn test_telemetry_logging_and_load_service() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(29_103);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

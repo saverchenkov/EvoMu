@@ -61,7 +61,7 @@ async fn create(ctx: &ServerContext, sess: &mut SessionState, name: &str) -> Res
 async fn character_slots_limit_three_per_account() {
     // parity: feat:character.char-slots
     eve_testkit::attest(&["feat:character.char-slots"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_001);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     let uid = s.user_id.unwrap();
@@ -96,7 +96,7 @@ async fn character_slots_limit_three_per_account() {
 async fn character_delete_prepare_cancel_and_biomass_to_doomheim() {
     // parity: feat:character.delete-character
     eve_testkit::attest(&["feat:character.delete-character"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_010);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
@@ -204,7 +204,7 @@ fn clone_rows(rep: PyRep) -> Vec<Vec<PyRep>> {
 async fn jump_clone_name_is_persisted_and_shown_in_clone_state() {
     // parity: feat:clones.jump-clone-name
     eve_testkit::attest(&["feat:clones.jump-clone-name"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_020);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     rpc(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", vec![PyRep::Integer(PILOT)]).await.unwrap();
@@ -265,7 +265,7 @@ async fn jump_clone_name_is_persisted_and_shown_in_clone_state() {
 async fn test_jump_clone_state_clones_implants_and_timers() {
     // parity: feat:clones.jump-clone-state
     eve_testkit::attest(&["feat:clones.jump-clone-state"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_030);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
@@ -399,7 +399,7 @@ fn ship_attr(all_info: &PyRep, attr_id: i64) -> f64 {
 async fn test_implant_plug_and_remove_destroys_implant() {
     // parity: feat:attributes.implant-plug, feat:attributes.implant-remove
     eve_testkit::attest(&["feat:attributes.implant-plug", "feat:attributes.implant-remove"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_040);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     rpc(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", vec![PyRep::Integer(PILOT)]).await.unwrap();
@@ -522,7 +522,7 @@ async fn test_booster_consume_and_side_effects_neurotoxin_skills() {
         "feat:attributes.booster-consume",
         "feat:attributes.booster-side-effects",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_050);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;

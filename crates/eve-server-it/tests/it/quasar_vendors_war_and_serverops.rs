@@ -178,7 +178,7 @@ async fn test_quasar_thirdpartyapi_tournament_and_ui() {
         "quasar:eveProto/generated/eve_public/ui/contenttag_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 201, 90_000_001, TEST_CORP_ID);
 
@@ -294,7 +294,7 @@ async fn test_quasar_universe_vanguard_and_vendors() {
         "quasar:eveProto/generated/eve/vendors/contentful/asset/asset_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 202, 90_000_001, TEST_CORP_ID);
 
@@ -503,7 +503,7 @@ async fn test_quasar_war_wormhole_and_serverops() {
         "feat:serverops.config-file",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 203, 90_000_001, TEST_CORP_ID);
 

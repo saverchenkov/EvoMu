@@ -28,7 +28,7 @@ fn make_ctx(base_unix: u64) -> (ServerContext, i64) {
     let char_id = 90_000_001_i64;
     db.acquire_online_lock(1, 601, Some(char_id), true, base_unix)
         .expect("online lock");
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     (ctx, char_id)
 }
@@ -573,7 +573,7 @@ async fn dogma_online_cargo_docked_burnout_zero_type_tp_ewar_and_lockdown_text_m
     let char_id = 90_000_001_i64;
     db.acquire_online_lock(1, 601, Some(char_id), true, base_unix)
         .expect("online lock");
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
 
     let sys_id = 30_000_142_u32;

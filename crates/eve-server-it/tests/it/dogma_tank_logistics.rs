@@ -95,7 +95,7 @@ pub(super) fn extract_attr_from_info(info_rep: &PyRep, attr_id: i64) -> f64 {
 async fn test_phase_4_dg4_and_exit_gate_full_cycle_journey() {
     // parity: plan:DG-4, feat:dogma.module-cycle, notify:OnGodmaShipEffect, notify:OnModulesDeactivating, rpc:charUnboundMgr.SelectCharacterID, rpc:dogmaIM.LinkAllWeapons, rpc:dogmaIM.LoadAmmo
     eve_testkit::attest(&["feat:dogma.module-cycle", "notify:OnGodmaShipEffect", "notify:OnModulesDeactivating"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4005);
@@ -390,7 +390,7 @@ async fn test_dg4_local_tank_asb_aar_rah_hull_adc_and_cap_booster() {
         "feat:modules.assault-damage-control",
         "feat:modules.cap-booster",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4201);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -856,7 +856,7 @@ async fn test_dg4_remote_logistics_mutadaptive_spool_and_impedance() {
         "feat:modules.remote-cap",
         "feat:modules.remote-assistance-impedance",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4202);

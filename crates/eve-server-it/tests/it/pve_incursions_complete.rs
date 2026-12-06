@@ -80,7 +80,7 @@ async fn test_pve_incursion_constellation_system_effects_and_tale_mgr() {
         "rpc:taleMgr.get_active_tales_by_template",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
     let kw = HashMap::new();
 
@@ -186,7 +186,7 @@ async fn test_pve_incursion_constellation_system_effects_and_tale_mgr() {
 // ============================================================================
 #[tokio::test]
 async fn test_pve_incursion_payout_fleet_and_influence_scaling() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
     let kw = HashMap::new();
 
@@ -346,7 +346,7 @@ async fn test_pve_incursion_payout_fleet_and_influence_scaling() {
 // ============================================================================
 #[tokio::test]
 async fn test_pve_incursion_mothership_multiwave_and_conclusion() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
 
     let (target_cid, hq_sys_id) = with_pve_special_reg(&ctx, |reg| {
@@ -453,7 +453,7 @@ async fn test_pve_incursion_mothership_multiwave_and_conclusion() {
 // ============================================================================
 #[tokio::test]
 async fn test_pve_incursion_concurrency_and_aoe_progression() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
 
     let (target_cid, vg_sys_id) = with_pve_special_reg(&ctx, |reg| {

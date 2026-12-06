@@ -114,7 +114,7 @@ async fn quasar_career_extended_endpoints_and_definitions() {
         "quasar:eveProto/generated/eve_public/career/goal_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_001, 90_000_001, 98_000_001);
 
@@ -224,7 +224,7 @@ async fn quasar_skill_plan_extended_endpoints_and_definitions() {
         "quasar:eveProto/generated/eve_public/skill/skilltype_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_002, 90_000_002, 98_000_001);
 
@@ -550,7 +550,7 @@ async fn quasar_achievement_milestones_rewards_and_events() {
         "quasar:eveProto/generated/eve_public/achievement/api/events_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_004, 90_000_004, 98_000_001);
 
@@ -820,7 +820,7 @@ async fn quasar_community_track_definitions_and_instances() {
         "quasar:eveProto/generated/eve_public/communitytrack/instance/instance_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_005, 90_000_005, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
@@ -871,7 +871,7 @@ async fn quasar_campaign_core_and_contribution_methods() {
         "quasar:eveProto/generated/eve_public/campaign/sideffect/sideffect_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_006, 90_000_006, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
@@ -910,7 +910,7 @@ async fn quasar_campaign_objective_and_track_descriptors() {
         "quasar:eveProto/generated/eve_public/campaign/ui/ui_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
     let obj_fd = reg.get_file_by_pyj("eveProto/generated/eve_public/campaign/objective/objective_pb2.pyj").expect("objective");
@@ -944,7 +944,7 @@ async fn quasar_campaign_triggers_and_event_matching() {
         "quasar:eveProto/generated/eve_public/campaign/trigger/tracktargetprogressreached/tracktargetprogressreached_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(20_008, 90_000_008, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");

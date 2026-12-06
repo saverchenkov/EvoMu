@@ -11,6 +11,7 @@ pub(crate) use eve_server::*;
 #[allow(unused_imports)]
 pub(crate) mod services {
     pub(crate) use eve_server::services::*;
+    pub(crate) use eve_server_economy::services::{industry_pi, lp_store};
     pub(crate) use eve_server_social::services::character_skills::character_contacts;
     pub(crate) use eve_server_social::services::{character_skills, fleet_social, mail_notify};
 }

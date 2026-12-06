@@ -682,7 +682,7 @@ pub struct QuasarGatewayHooks {
 }
 
 /// Formats non-empty raw idempotency token bytes as lowercase hexadecimal.
-pub(crate) fn encode_idempotency_bytes_hex(bytes: &[u8]) -> Option<String> {
+pub fn encode_idempotency_bytes_hex(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         None
     } else {

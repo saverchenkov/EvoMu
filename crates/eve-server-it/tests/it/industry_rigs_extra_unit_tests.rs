@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use eve_server::services::industry_pi::industry_rigs::{
+use eve_server_economy::services::industry_pi::industry_rigs::{
     StructureIndustryBonuses, StructureRigBonuses, clear_sde_adjusted_prices,
     collect_live_market_adjusted_prices_with_sde, compute_activity_ptv_multiplier,
     compute_market_adjusted_price_from_snap_with_sde,
@@ -13,7 +13,7 @@ use eve_server::services::industry_pi::industry_rigs::{
     validate_capital_construction_restrictions,
 };
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::IndustryJobCostMeta;
+use eve_server_economy::services::industry_pi::IndustryJobCostMeta;
 use eve_db::{
     IndustryJobRecord, InventoryFlag, InventoryItemRecord, MarketHistoryDayRecord,
     SystemDynamicState, UpwellStructureRecord, WorldRepository,
@@ -30,7 +30,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn make_ctx() -> ServerContext {
     let sde = shared_sde();
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn make_type(type_id: u32, group_id: u32, base_price: f64, attrs: &[(u16, f64)]) -> InvType {

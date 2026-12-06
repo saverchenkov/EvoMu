@@ -28,7 +28,7 @@ async fn notify_batch2_fighters_ewar_mutual_wars_strip_and_tracker() {
         "notify:OnSignalTrackerStructureUpdate",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let sys_lowsec = 30_002_537_u32;
     let (carrier_id, target_ship_id) = (610_000_001_i64, 610_000_002_i64);
@@ -426,7 +426,7 @@ async fn notify_batch2_probe_scanning_abyssal_and_void_space() {
         "notify:OnAddExpiryDurationForVoidSpaceContent",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let jita_dock_pos = ctx.sde.stations[&JITA_STATION].position + DVec3::new(500.0, 0.0, 0.0);
     let (ship_id, launcher_id, probe_stack_id, fil_id) = (620_000_001_i64, 620_000_010_i64, 620_000_011_i64, 620_000_020_i64);
     let mut sess = login_in_space(&ctx, 8_301, "demo", "demo-secret", PILOT_A, ship_id, 621, SYS_JITA, jita_dock_pos).await;
@@ -562,7 +562,7 @@ async fn notify_batch2_void_exit_seasons_expert_systems_and_node_graphs() {
         "notify:OnExpertSystemsUpdated",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (ship_id, ship_b_id, fil_id, es_item_id) = (630_000_001_i64, 630_000_002_i64, 630_000_010_i64, 630_000_020_i64);
     let mut sess = login_in_space(&ctx, 8_401, "demo", "demo-secret", PILOT_A, ship_id, 621, SYS_JITA, DVec3::ZERO).await;

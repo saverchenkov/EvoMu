@@ -12,7 +12,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_phase_0_s2_fighter_mgr_unimplemented_rpc() {
     // parity: plan:S-2, rpc:charUnboundMgr.SelectCharacterID, rpc:fighterMgr.CmdActivateAbilitySlots
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(902);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -66,7 +66,7 @@ async fn test_phase_0_s2_fighter_mgr_unimplemented_rpc() {
 #[tokio::test]
 async fn test_ship_operations_logoff_scoop_drop_and_dirt() {
     // parity: rpc:ship.ResetDirtTimestamp, rpc:ship.SafeLogoff, rpc:ship.AbortSafeLogoff, rpc:ship.GetDirtTimestamp
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(903);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

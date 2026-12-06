@@ -1268,7 +1268,7 @@ async fn test_r4_175_poco_tax_syncs_corp_wallet_division_zero() {
             },
         );
         // Configure player POCO owned by corp_id with 10% tax rate
-        let settings = eve_server::services::industry_pi::pi_helpers::OrbitalCustomsSettings {
+        let settings = eve_server_economy::services::industry_pi::pi_helpers::OrbitalCustomsSettings {
             planet_id,
             orbital_type_id: 2233,
             owner_corp_id: corp_id,
@@ -1283,7 +1283,7 @@ async fn test_r4_175_poco_tax_syncs_corp_wallet_division_zero() {
             allow_standings: true,
             minimum_standing: -10.0,
         };
-        eve_server::services::industry_pi::pi_helpers::save_orbital_settings(snap, planet_id, &settings);
+        eve_server_economy::services::industry_pi::pi_helpers::save_orbital_settings(snap, planet_id, &settings);
     });
 
     ctx.dispatch_rpc(

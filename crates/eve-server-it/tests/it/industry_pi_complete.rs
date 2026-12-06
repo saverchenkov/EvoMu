@@ -8,7 +8,7 @@ use eve_db::{
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::IndustryJobCostMeta;
+use eve_server_economy::services::industry_pi::IndustryJobCostMeta;
 use std::collections::{HashMap, HashSet};
 
 const JITA_STATION_ID: i64 = 60_003_760;
@@ -75,7 +75,7 @@ async fn test_industry_blueprint_data_owner_limits_facilities_taxes_and_sci() {
         "feat:industry.cost-index", "feat:industry.structure-rigs", "feat:industry.structure-standup-rig-security-multipliers",
         "feat:industry.job-slots", "feat:industry.corp-industry",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let corp_id = 98_000_001;
@@ -199,7 +199,7 @@ async fn test_industry_blueprint_data_owner_limits_facilities_taxes_and_sci() {
 
 #[tokio::test]
 async fn test_industry_capital_construction_restrictions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p = 90_000_001;
     let corp = 98_000_001;
     let mut sess = setup_pilot(&ctx, 603, "demo", "demo-secret", p).await;
@@ -315,7 +315,7 @@ async fn test_industry_capital_construction_restrictions() {
 
 #[tokio::test]
 async fn test_lifecycle_industry_pause_and_many_jobs() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let p = 90_000_001;
     let corp = 98_000_001;
@@ -392,7 +392,7 @@ async fn test_lifecycle_industry_pause_and_many_jobs() {
         assert_eq!(snap.industry_jobs.get(&jid1).unwrap().status, "Active");
         assert_eq!(snap.industry_jobs.get(&jid3).unwrap().status, "Paused");
         assert_eq!(
-            eve_server::services::industry_pi::load_job_cost_meta(snap, jid3).unwrap().paused_at_unix,
+            eve_server_economy::services::industry_pi::load_job_cost_meta(snap, jid3).unwrap().paused_at_unix,
             Some(now_u + 3_600), "Pause starts at fuel exhaustion timestamp"
         );
     });
@@ -424,7 +424,7 @@ async fn test_lifecycle_industry_pause_and_many_jobs() {
         let mut meta = IndustryJobCostMeta::default();
         meta.use_corp = true;
         meta.owner_id = corp;
-        eve_server::services::industry_pi::save_job_cost_meta(snap, corp_jid, &meta);
+        eve_server_economy::services::industry_pi::save_job_cost_meta(snap, corp_jid, &meta);
         if let Some(ch) = snap.characters.get_mut(&p) { ch.corporation_id = 1000035; }
     });
 
@@ -463,7 +463,7 @@ async fn run_industry_jobs_suite() -> (usize, f64, f64, i64, &'static str) {
         "feat:industry.job-cancel", "feat:industry.job-list", "feat:industry.job-range", "feat:industry.industry-monitor",
         "feat:industry.blueprint-lock", "feat:structures.service-reactions",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let corp_id = 98_000_002;
@@ -594,7 +594,7 @@ async fn run_industry_jobs_suite() -> (usize, f64, f64, i64, &'static str) {
         assert!(snap.items[&copy_bpc_id].is_blueprint_copy);
     });
 
-    let is_fulcrum = ctx.db.with_snapshot(|snap| { eve_server::services::industry_pi::is_fulcrum_pirate_ship_bonus_applicable(&ctx, snap, Some(char_id), 73787, 1, 60_015_187) });
+    let is_fulcrum = ctx.db.with_snapshot(|snap| { eve_server_economy::services::industry_pi::is_fulcrum_pirate_ship_bonus_applicable(&ctx, snap, Some(char_id), 73787, 1, 60_015_187) });
     assert!(!is_fulcrum);
 
     let pack_fail = rpc(&ctx, &mut sess, "repackagingSvc", "RepackageItems", &[PyRep::Integer(bpo_id), PyRep::Bool(false)]).await.unwrap_err();
@@ -739,7 +739,7 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
         "feat:pi.pi-notifications",
         "feat:pi.abandon-colony",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -934,7 +934,7 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
 
     // Verify PI notifications for extractor completion and storage capacity (feat:pi.pi-notifications)
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == ext_pin_id) {
             pin.program_install_unix = 1;
             pin.expiry_time_unix = Some(10);
@@ -945,7 +945,7 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
         if let Some(col) = snap.planetary_colonies.get_mut(&(char_id, JITA_PLANET_ID)) {
             col.last_extracted_unix = 1;
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
     });
     let _ = ctx
         .dispatch_rpc(&mut sess, "planetMgr", None, "GetColony", &[PyRep::Integer(JITA_PLANET_ID)], &kw, None)
@@ -965,11 +965,11 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
     assert!(pers_notifs.iter().any(|r| r.receiver_id == char_id && r.data.contains("PlanetStorageFull")));
     drop(pers_notifs);
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == cc_pin_id) {
             pin.contents.clear();
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
     });
     let produced_tid = flush_res.dict_get("producedTypeID").and_then(|v| v.as_i64()).unwrap_or(first_p0_tid as i64) as TypeId;
     let comms_exp = vec![(PyRep::Integer(produced_tid as i64), PyRep::Integer(100))];
@@ -1022,10 +1022,10 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
     assert_eq!(xfer_cd_err.code, "CannotImportExportActionsThrottled");
 
     ctx.db.with_mut_snapshot(|snap| {
-        eve_server::services::industry_pi::save_orbital_settings(
+        eve_server_economy::services::industry_pi::save_orbital_settings(
             snap,
             JITA_PLANET_ID,
-            &eve_server::services::industry_pi::OrbitalCustomsSettings {
+            &eve_server_economy::services::industry_pi::OrbitalCustomsSettings {
                 planet_id: JITA_PLANET_ID,
                 owner_corp_id: corp_id,
                 ..Default::default()
@@ -1080,11 +1080,11 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
 
     sess.station_id = None;
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == cc_pin_id) {
             *pin.contents.entry(first_p0_tid).or_insert(0) += 5_000;
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
     });
     let launch_res = ctx
         .dispatch_rpc(
@@ -1218,7 +1218,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
     const WATER_P1_TYPE_ID: TypeId = 3645;
     const AQUEOUS_LIQUIDS_P0_TYPE_ID: TypeId = 2268;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_ceo = 90_000_001;
@@ -1428,16 +1428,16 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
                 last_extracted_unix: now_u,
             },
         );
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_ceo, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_ceo, JITA_PLANET_ID, 3);
         net.last_simulated_unix = now_u;
         net.pins = vec![
-            eve_server::services::industry_pi::PiPinState {
+            eve_server_economy::services::industry_pi::PiPinState {
                 pin_id: 701,
                 type_id: GAS_COMMAND_CENTER_TYPE_ID,
                 contents: HashMap::from([(WATER_P1_TYPE_ID, 100)]),
                 ..Default::default()
             },
-            eve_server::services::industry_pi::PiPinState {
+            eve_server_economy::services::industry_pi::PiPinState {
                 pin_id: 702,
                 type_id: GAS_EXTRACTOR_TYPE_ID,
                 extractor_resource_type_id: Some(AQUEOUS_LIQUIDS_P0_TYPE_ID),
@@ -1446,7 +1446,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
                 ..Default::default()
             },
         ];
-        eve_server::services::industry_pi::save_pi_network(snap, char_ceo, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_ceo, JITA_PLANET_ID, &net);
     });
 
     for _ in 0..5 {
@@ -1455,7 +1455,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
             .expect("StartTicking at 0 elapsed seconds");
     }
     let extracted_after_zero_time = ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_ceo, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_ceo, JITA_PLANET_ID, 3);
         net.pins.iter().map(|p| p.contents.get(&AQUEOUS_LIQUIDS_P0_TYPE_ID).copied().unwrap_or(0)).sum::<u64>()
     });
     assert_eq!(extracted_after_zero_time, 0, "StartTicking must not fabricate extraction when 0 real seconds elapsed");

@@ -77,7 +77,7 @@ async fn test_skin_licences_activation_listing_and_timed_expiry() {
     // parity: feat:cosmetics.skin-licenses, feat:cosmetics.skin-activate, feat:cosmetics.skin-expiry
     eve_testkit::attest(&["feat:cosmetics.skin-licenses", "feat:cosmetics.skin-activate", "feat:cosmetics.skin-expiry"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = login(&ctx, 2001, "demo", "demo-secret", char_id).await;
@@ -170,7 +170,7 @@ async fn test_ui_links_station_guests_achievements_offers_and_nes_intro() {
         "feat:ui.nes-intro",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let a_id = 90_000_001;
     let b_id = 90_000_002;
     let mut a = login(&ctx, 2101, "demo", "demo-secret", a_id).await;

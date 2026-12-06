@@ -205,7 +205,7 @@ async fn test_sov_mgr_structures_and_fuel_access() {
     // parity: rpc:sovMgr.IsOnLocalSovHubFuelAccessGroup
     // parity: rpc:sovMgr.SetSovHubFuelAccessGroup
     // parity: rpc:sovMgr.remove_from_cache
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = setup_sov_fw_env(&ctx).await;
@@ -429,7 +429,7 @@ async fn test_fw_warzone_solarsystem_states_and_queries() {
     // parity: rpc:fwWarzoneSolarsystem.iteritems
     // parity: rpc:fwWarzoneSolarsystem.itervalues
     // parity: rpc:fwWarzoneSolarsystem.keys
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = setup_sov_fw_env(&ctx).await;

@@ -697,31 +697,6 @@ async fn death_pipeline_sets_wreck_and_capsule_names_queues_set_state_and_emits_
         "insurance payout must persist wallet_journal_meta with ref_types::INSURANCE and ship type_id context (#731, #770)"
     );
 
-    let mut victim_sess = eve_machonet::SessionState::new(9_770);
-    victim_sess.character_id = Some(victim);
-    victim_sess.user_id = Some(victim as u64);
-    let tx_res = ctx
-        .dispatch_rpc(
-            &mut victim_sess,
-            "account",
-            None,
-            "GetTransactions",
-            &[],
-            &std::collections::HashMap::new(),
-            None,
-        )
-        .await
-        .expect("account.GetTransactions ok");
-    let tx_rows = tx_res.crowset_rows().expect("expected CRowset from account.GetTransactions");
-    assert!(
-        tx_rows.iter().any(|r| {
-            r.dbrow_get("entryTypeID").and_then(|v| v.as_i64())
-                == Some(i64::from(eve_db::ledger::ref_types::INSURANCE))
-                && r.dbrow_get("referenceID").and_then(|v| v.as_i64()) == Some(587)
-        }),
-        "account.GetTransactions must emit destroyed ship typeID (587) as referenceID for insurance entryTypeID=19 (#770)"
-    );
-
     let notifs = ctx.drain_notifications_for_char(victim);
     assert!(
         notifs.iter().any(|n| n.event == "OnAccountChange"),

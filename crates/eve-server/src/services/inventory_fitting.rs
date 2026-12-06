@@ -38,7 +38,7 @@ pub use fitting_module_cycles::*;
 
 #[path = "fitting_saved_multifit.rs"]
 pub mod fitting_saved_multifit;
-pub(crate) use fitting_saved_multifit::*;
+pub use fitting_saved_multifit::*;
 
 #[path = "fitting_dogma_ops.rs"]
 pub mod fitting_dogma_ops;
@@ -46,7 +46,7 @@ pub(crate) use fitting_dogma_ops::*;
 
 #[path = "fitting_containers_ships.rs"]
 pub mod fitting_containers_ships;
-pub(crate) use fitting_containers_ships::*;
+pub use fitting_containers_ships::*;
 
 #[path = "fitting_containers_ships_ops.rs"]
 pub mod fitting_containers_ships_ops;
@@ -65,13 +65,13 @@ pub(crate) use fitting_cyno_portal::*;
 
 #[path = "fitting_ship_forcefield.rs"]
 pub mod fitting_ship_forcefield;
-pub(crate) use fitting_ship_forcefield::*;
+pub use fitting_ship_forcefield::*;
 
 #[path = "fitting_ship_bays.rs"]
 pub mod fitting_ship_bays;
 pub(crate) use fitting_ship_bays::*;
 
-pub(crate) use super::inventory_bound::{get_effective_corp_roles_at_location, item_to_packed_cells};
+pub use super::inventory_bound::{get_effective_corp_roles_at_location, item_to_packed_cells};
 
 /// Mechanic roll in `[0, 1)` from the context RNG (seeded test RNG); `0.5` if the OS CSPRNG is unreadable.
 pub(crate) fn csprng_unit_f64(ctx: &ServerContext) -> f64 {

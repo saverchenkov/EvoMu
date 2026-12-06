@@ -28,7 +28,7 @@ async fn test_so1_mail_lifecycle_labels_mailing_lists_cspa_and_calendar() {
         "feat:social.mail-labels",
         "feat:social.mail-trash",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Login Pilot 1 (Demo, 90000001) and Pilot 2 (Other, 90000002)
@@ -550,7 +550,7 @@ async fn test_so2_fleet_manager_hierarchy_broadcast_and_fleet_warp() {
         "feat:navigation.warp-to-member",
         "feat:navigation.fleet-warp",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Login Pilot 1 (FC) and Pilot 2 (Member)
@@ -1084,7 +1084,7 @@ async fn test_so7_chat_channels_local_corp_fleet_player_and_private() {
         "feat:social.chat-player-channels",
         "feat:social.chat-private",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

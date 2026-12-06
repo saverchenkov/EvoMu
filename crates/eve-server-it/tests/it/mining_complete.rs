@@ -172,7 +172,7 @@ fn make_item(
 async fn test_mn01_mn02_c5_static_data_and_belt_ore_distribution() {
     // parity: feat:mining.static-data
     eve_testkit::attest(&["feat:mining.static-data"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // 1. Static data verification from SDE (`feat:mining.static-data`):
@@ -249,7 +249,7 @@ async fn test_mn01_mn02_c5_static_data_and_belt_ore_distribution() {
 async fn test_mn05_special_holds_and_mining_to_jetcan() {
     // parity: feat:ships.special-holds, feat:mining.ore-hold, feat:mining.mining-to-jetcan, rpc:ship.Jettison, plan:MN-05
     eve_testkit::attest(&["feat:ships.special-holds", "feat:mining.ore-hold", "feat:mining.mining-to-jetcan", "plan:MN-05"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;
@@ -608,7 +608,7 @@ async fn test_mn05_special_holds_and_mining_to_jetcan() {
 async fn test_mn08_ice_and_gas_harvesting() {
     // parity: feat:mining.ice-belts, feat:mining.ice-harvester, feat:mining.gas-harvesting, plan:MN-08
     eve_testkit::attest(&["feat:mining.ice-belts", "feat:mining.ice-harvester", "feat:mining.gas-harvesting", "plan:MN-08"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;

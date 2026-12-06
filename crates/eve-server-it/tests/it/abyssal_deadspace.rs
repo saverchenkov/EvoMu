@@ -28,7 +28,7 @@ pub(crate) fn fast_ctx() -> ServerContext {
     });
     let db = std::sync::Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -937,13 +937,13 @@ async fn test_abyssal_in_pocket_restrictions_boundary_damage_and_clearing() {
     });
 
     // Downtime outside 11:00 UTC window (10:55 UTC) must NOT evacuate active pocket; inside 11:00 UTC window (11:01 UTC) evacuates & destroys deployed drones
-    let dt_non_window = eve_server::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
+    let dt_non_window = eve_server_economy::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
     assert_eq!(dt_non_window.get("is1100UtcWindow"), Some(&0));
     assert_eq!(dt_non_window.get("evacuatedAbyssalPilots"), Some(&0), "Outside 11:00 UTC window must not evacuate pocket");
     assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char2].solar_system_id), p2_sys);
 
     ctx.advance_virtual_clock(360); // 10:55 UTC -> 11:01 UTC (6m elapsed, well within 20m Abyssal timer)
-    let dt_window = eve_server::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
+    let dt_window = eve_server_economy::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
     assert_eq!(dt_window.get("is1100UtcWindow"), Some(&1));
     assert!(dt_window.get("evacuatedAbyssalPilots").copied().unwrap_or(0) >= 1, "11:00 UTC downtime rescues active pocket");
     assert!(origin_h.get_ball_snapshot(ship2).await.unwrap().is_some(), "Evacuated ship ball spawned in origin solar system ballpark");
@@ -1566,7 +1566,7 @@ async fn test_abyssal_downtime_evacuation_purges_abandoned_and_orphaned_drones()
         .await;
 
     ctx.advance_virtual_clock(360);
-    let dt_res = eve_server::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
+    let dt_res = eve_server_economy::services::wallet_serverops::run_daily_downtime_and_jobs(&ctx);
     assert_eq!(dt_res.get("is1100UtcWindow"), Some(&1));
     assert!(dt_res.get("evacuatedAbyssalPilots").copied().unwrap_or(0) >= 1);
 
@@ -1603,8 +1603,8 @@ async fn test_world_repository_distinct_instance_id_and_ballpark_isolation() {
     assert_ne!(r2.instance_id(), r3.instance_id());
     assert_ne!(r1.instance_id(), r3.instance_id());
 
-    let ctx_a = ServerContext::with_repository(r1.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
-    let ctx_b = ServerContext::with_repository(r2.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx_a = ServerContext::with_repository(r1.clone()).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx_b = ServerContext::with_repository(r2.clone()).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = SYS_08_LASHESIH;
     let ball_id = 742_900_001_i64;
     let h_a = ctx_a.systems.get_or_spawn(sys_id);

@@ -110,7 +110,7 @@ async fn test_corp_welcome_mail_and_structures() {
     // parity: rpc:corpRegistry.SetStructureReinforceDefault
     // parity: rpc:corpRegistry.GetStructureReinforceDefault
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 61_004, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 61_007, "other", "other-secret", PILOT_2).await;
 
@@ -306,7 +306,7 @@ async fn test_corp_alliances_wars_and_aggression() {
     // parity: rpc:corpRegistry.DeleteAllianceApplication
     // parity: rpc:corpRegistry.DeclareWarAgainst
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 61_005, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 61_006, "other", "other-secret", PILOT_2).await;
 

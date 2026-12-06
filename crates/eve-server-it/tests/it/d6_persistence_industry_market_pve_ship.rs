@@ -45,7 +45,7 @@ const ALSC_CONTAINER_TYPE_ID: u32 = 17_366;
 
 fn open_ctx_at(path: &Path, now_unix: u64) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }
@@ -171,7 +171,7 @@ async fn test_d6_industry_pi_and_market_wallet_history_durable_across_sqlite_res
             snap.module_online_states.insert(910_019, true);
             snap.structures.insert(metenox_id, make_structure(metenox_id, 81826, CORP_ID, LOWSEC_SYS_ID, "Durable Metenox", "ShieldVulnerable", 200));
             snap.items.insert(910_020, make_item(910_020, 81143, CORP_ID, metenox_id, InventoryFlag::SpecializedFuelBay, 500, false));
-            eve_server::services::industry_pi::save_orbital_settings(snap, PLANET_ID, &eve_server::services::industry_pi::OrbitalCustomsSettings { planet_id: PLANET_ID, owner_corp_id: CORP_ID, ..Default::default() });
+            eve_server_economy::services::industry_pi::save_orbital_settings(snap, PLANET_ID, &eve_server_economy::services::industry_pi::OrbitalCustomsSettings { planet_id: PLANET_ID, owner_corp_id: CORP_ID, ..Default::default() });
         });
 
         let mut sess_p1 = login_select(&ctx, 8101, "demo", "demo-secret", P1).await;
@@ -253,7 +253,7 @@ async fn test_d6_industry_pi_and_market_wallet_history_durable_across_sqlite_res
         let old_hist = call(&ctx, &mut sess_p1, "marketProxy", "GetOldPriceHistory", &[PyRep::Integer(TRITANIUM as i64)]).await.expect("GetOldPriceHistory");
         call_kw(&ctx, &mut sess_p1, "account", "GiveCashFromCorpAccount", &[PyRep::Integer(P2), PyRep::Real(50_000.0), PyRep::Integer(1000)], &[("reason", PyRep::String("Corp dividend".into()))]).await.expect("GiveCashFromCorpAccount");
 
-        let bill_id = eve_server::services::wallet_serverops::create_bill(&ctx, 2, CORP_ID, 1_000_035, 250_000.0, ctx.now_unix() + 86_400, 0.0, JITA_STATION_ID, 0);
+        let bill_id = eve_server_economy::services::wallet_serverops::create_bill(&ctx, 2, CORP_ID, 1_000_035, 250_000.0, ctx.now_unix() + 86_400, 0.0, JITA_STATION_ID, 0);
         let trade_rep = call(&ctx, &mut sess_p1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await.expect("InitiateTrade");
         let trade_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&trade_rep).expect("InitiateTrade bound id");
         let trade_id = call(&ctx, &mut sess_p1, "trademgr", "List", &[PyRep::Integer(trade_bid as i64)]).await.expect("List trade").dict_get("tradeContainerID").and_then(|v| v.as_i64()).unwrap();

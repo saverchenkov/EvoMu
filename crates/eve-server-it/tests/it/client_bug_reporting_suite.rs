@@ -177,7 +177,7 @@ fn test_log_ring_buffer_snapshot() {
 
 #[tokio::test]
 async fn test_bug_incident_bundle_snapshot_and_queue() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut session = SessionState::new(101);
     session.user_id = Some(1);
     session.character_id = Some(90_000_001);
@@ -231,7 +231,7 @@ async fn test_bug_incident_bundle_snapshot_and_queue() {
 
 #[tokio::test]
 async fn test_alert_send_client_stack_trace_alert_queues_bundle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let temp_dir =
         std::env::temp_dir().join(format!("evomu_test_alert_queue_{}", Uuid::new_v4()));
     ctx.bug_reporting.set_queue_dir_override(Some(temp_dir.clone()));
@@ -282,7 +282,7 @@ async fn test_alert_send_client_stack_trace_alert_queues_bundle() {
 
 #[tokio::test]
 async fn test_macho_handshake_and_global_config_enable_v24_f12_bug_button() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Verify LAN-host-aware config_vals advertised inside CryptoServerHandshake
     let cfg_vals = build_client_global_config(&ctx, Some("192.168.1.50"));
@@ -382,7 +382,7 @@ async fn test_macho_handshake_and_global_config_enable_v24_f12_bug_button() {
 
 #[tokio::test]
 async fn test_f12_bugreporter_http_endpoints_zip_extraction_and_security_guards() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let temp_dir = std::env::temp_dir().join(format!("evomu_f12_http_test_{}", Uuid::new_v4()));
     ctx.bug_reporting.set_queue_dir_override(Some(temp_dir.clone()));
 
@@ -784,7 +784,7 @@ fn test_sync_bugs_cli_dry_run_supports_both_crashes_and_f12_reports() {
 
 #[tokio::test]
 async fn test_alert_send_client_stack_trace_alert_suppresses_benign_and_preserves_telemetry() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let temp_dir =
         std::env::temp_dir().join(format!("evomu_test_alert_benign_{}", Uuid::new_v4()));
     ctx.bug_reporting.set_queue_dir_override(Some(temp_dir.clone()));

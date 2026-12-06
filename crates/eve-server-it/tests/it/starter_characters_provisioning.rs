@@ -54,6 +54,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn starter_test_context(base_unix: Option<u64>) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::with_demo_seed());
     let ctx = ServerContext::with_sde_and_repository(shared_sde(), db)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     if let Some(ts) = base_unix {
         let clock = Arc::new(VirtualServerClock::with_fixed_base(ts));
@@ -65,6 +66,7 @@ fn starter_test_context(base_unix: Option<u64>) -> Arc<ServerContext> {
 fn fast_checkout_test_ctx(free_fast_checkout_plex: bool, starter_plex_balance: i64) -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
     let mut ctx = ServerContext::with_sde_and_repository(shared_sde(), db)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_free_fast_checkout_plex(free_fast_checkout_plex);
     ctx.feature_flags.write().unwrap().starter_plex_balance = starter_plex_balance;
@@ -958,6 +960,7 @@ async fn create_character_and_starter_provisioning_plex_grants_and_sqlite_roundt
     }];
     let ctx1 = ServerContext::from_config(&cfg1)
         .expect("from_config")
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ids = provision_starter_characters(&ctx1, &cfg1).await;
     assert_eq!(ids.len(), 1);

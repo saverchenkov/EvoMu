@@ -174,7 +174,7 @@ async fn deploy_and_complete_beacon(
 
 #[tokio::test]
 async fn test_shipcaster_landing_pads_and_launchers() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.advance_secs(600);
     let mut sess = SessionState::new(20_201);
@@ -263,7 +263,7 @@ async fn test_shipcaster_landing_pads_and_launchers() {
 
 #[tokio::test]
 async fn test_starter_and_interstellar_shipcaster_jumps() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.advance_secs(600);
     let mut sess = SessionState::new(20_202);
@@ -518,7 +518,7 @@ async fn test_population_cap_load_slots_and_migration() {
     // parity: rpc:populationCap.MoveCharacterToNewSystem
     eve_testkit::attest(&["rpc:populationCap.MoveCharacterToNewSystem"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(20_203);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
 

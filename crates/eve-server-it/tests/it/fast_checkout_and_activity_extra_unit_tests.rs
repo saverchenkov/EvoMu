@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::service_test_fixtures::{auth_session, test_ctx, PyRepTestExt};
-use eve_server::services::fast_checkout_and_activity::*;
+use eve_server_economy::services::fast_checkout_and_activity::*;
 use eve_server::services::quasar_payment_store_types::{
     save_store_catalog, save_store_offer_tags, PaymentReceiptRecord, PaymentTokenRecord,
     StoreCatalog, StoreCategory, StoreOffer, StoreProduct,

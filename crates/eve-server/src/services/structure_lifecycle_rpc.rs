@@ -32,17 +32,17 @@ pub fn resolve_facility_offline_moment_opt(
 
 /// Result of projecting or synchronizing an industry job's pause/resume state against
 /// its hosting facility's current online state and offline timestamp.
-pub(crate) struct IndustryJobPauseTransition {
-    pub(crate) job: eve_db::IndustryJobRecord,
-    pub(crate) meta: IndustryJobCostMeta,
-    pub(crate) job_changed: bool,
-    pub(crate) meta_changed: bool,
+pub struct IndustryJobPauseTransition {
+    pub job: eve_db::IndustryJobRecord,
+    pub meta: IndustryJobCostMeta,
+    pub job_changed: bool,
+    pub meta_changed: bool,
 }
 
 /// Computes the canonical pause/resume state transition for an active or paused industry job.
 /// Shared between mutating lifecycle sync (`sync_industry_job_pause_states_at`) and read-only
 /// job views (`effective_industry_job_view`) so UI reads match completion accounting.
-pub(crate) fn compute_industry_job_pause_transition(
+pub fn compute_industry_job_pause_transition(
     snap: &eve_db::WorldStateSnapshot,
     job: &eve_db::IndustryJobRecord,
     meta: &IndustryJobCostMeta,
@@ -103,7 +103,7 @@ pub(crate) fn compute_industry_job_pause_transition(
     }
 }
 
-pub(crate) fn sync_industry_job_pause_states_at(
+pub fn sync_industry_job_pause_states_at(
     snap: &mut eve_db::WorldStateSnapshot,
     now_unix: u64,
     offline_is_now: bool,

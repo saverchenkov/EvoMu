@@ -235,7 +235,7 @@ pub fn is_container_group(group_id: u32, type_id: TypeId) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_container_unlocked_snap(
+pub fn is_container_unlocked_snap(
     snap: &WorldStateSnapshot,
     target_id: i64,
     char_id: i64,

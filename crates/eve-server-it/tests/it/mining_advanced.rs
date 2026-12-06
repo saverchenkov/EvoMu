@@ -114,7 +114,7 @@ async fn test_mn13_moon_extraction_lifecycle_and_fracture() {
         "rpc:moonExtractions.GetMoonResourcesForStructure",
         "rpc:moonExtractions.StartNewExtraction",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1301).await;
 
@@ -267,7 +267,7 @@ async fn test_mn13_moon_extraction_lifecycle_and_fracture() {
 async fn test_mn14_auto_moon_mining_service() {
     // parity: feat:mining.metenox, rpc:autoMoonMining.RequestMiningCycleOutput, rpc:autoMoonMining.RequestMiningDetails
     eve_testkit::attest(&["feat:mining.metenox", "rpc:autoMoonMining.RequestMiningCycleOutput", "rpc:autoMoonMining.RequestMiningDetails"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1401).await;
@@ -411,7 +411,7 @@ async fn test_mn14_auto_moon_mining_service() {
 async fn test_mn15_corp_mining_ledger_service_and_observer_tracking() {
     // parity: rpc:corpMiningLedger.GetObserverLedger, rpc:corpMiningLedger.GetObserversWithMiningEvents
     eve_testkit::attest(&["rpc:corpMiningLedger.GetObserverLedger", "rpc:corpMiningLedger.GetObserversWithMiningEvents"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1501).await;
 
@@ -548,7 +548,7 @@ async fn test_mn15_corp_mining_ledger_service_and_observer_tracking() {
 // ============================================================================
 #[tokio::test]
 async fn test_metenox_moon_drill_fuel_exhaustion_regression() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1402).await;
@@ -702,7 +702,7 @@ async fn test_action_plan_mn13_to_mn16_moons_metenox_sites_ledgers() {
         "notify:OnMoonExtractionUpdate",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     eve_server::services::serverops_cluster::set_scheduled_downtime_enabled(&ctx, false);
     let kw = HashMap::new();
@@ -1418,7 +1418,7 @@ async fn test_mn16_in_space_and_structure_compression_and_decompression() {
         "rpc:structureCompressionMgr.DecompressGasInStructure",
         "rpc:structureCompressionMgr.GetMyGasDecompressionEfficiency",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1601).await;
 
@@ -1693,7 +1693,7 @@ async fn test_mn16_in_space_and_structure_compression_and_decompression() {
 // ============================================================================
 #[tokio::test]
 async fn test_mn17_living_world_npc_mining_ops_and_market_hauling() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.clock().set_paused(true);
     let director = LivingWorldDirector::new();
 
@@ -1758,7 +1758,7 @@ async fn test_mn17_living_world_npc_mining_ops_and_market_hauling() {
 async fn test_mn18_mining_missions_and_career_goals_from_ledger() {
     // parity: rpc:agentMgr.GetAgents, rpc:agentMgr.GetMyJournalDetails, rpc:seasonManager.get_character_progress_by_character_id
     eve_testkit::attest(&["rpc:agentMgr.GetAgents", "rpc:agentMgr.GetMyJournalDetails", "rpc:seasonManager.get_character_progress_by_character_id"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = create_auth_session(&ctx, 1801).await;
 

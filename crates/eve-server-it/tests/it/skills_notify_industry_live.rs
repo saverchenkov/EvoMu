@@ -53,7 +53,7 @@ async fn test_live_lifecycle_corp_quit_cleanup() {
     // parity: feat:lifecycle.corp-quit-cleanup
     eve_testkit::attest(&["feat:lifecycle.corp-quit-cleanup"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut ceo = gm_pilot_in_space(&ctx, 51, 93_500_001, TYPE_VELATOR, PERIMETER_SYS).await;
     let mut member = gm_pilot_in_space(&ctx, 52, 93_500_002, TYPE_VELATOR, PERIMETER_SYS).await;
@@ -159,7 +159,7 @@ async fn test_live_lifecycle_industry_pause_and_many() {
     // parity: feat:lifecycle.industry-pause-and-many
     eve_testkit::attest(&["feat:lifecycle.industry-pause-and-many"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut builder = gm_pilot_in_space(&ctx, 61, 93_600_001, TYPE_VELATOR, PERIMETER_SYS).await;
     let mut co_worker = gm_pilot_in_space(&ctx, 62, 93_600_002, TYPE_VELATOR, PERIMETER_SYS).await;
@@ -322,7 +322,7 @@ async fn test_live_skills_omega_weekly_free_sp() {
     // parity: feat:skills.omega-weekly-free-sp
     eve_testkit::attest(&["feat:skills.omega-weekly-free-sp"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut gm = gm_pilot_in_space(&ctx, 71, 93_700_001, TYPE_VELATOR, PERIMETER_SYS).await;
     let pilot = gm_pilot_in_space(&ctx, 72, 93_700_002, TYPE_VELATOR, PERIMETER_SYS).await;
@@ -434,7 +434,7 @@ async fn test_live_skills_omega_weekly_free_sp() {
 #[tokio::test]
 async fn test_live_notify_chat_bans_and_cluster_shutdown() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     assert_eq!(ctx.now_unix(), TEST_CLOCK_BASE_UNIX);
     let mut gm = gm_pilot_in_space(&ctx, 81, 93_800_001, TYPE_VELATOR, PERIMETER_SYS).await;

@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::industry_jobs::handle_industry_jobs;
-use eve_server::services::industry_pi::ATTR_BLUEPRINT_TE;
+use eve_server_economy::services::industry_pi::industry_jobs::handle_industry_jobs;
+use eve_server_economy::services::industry_pi::ATTR_BLUEPRINT_TE;
 use eve_db::types::UpwellStructureRecord;
 use eve_db::{
     corp_roles, CorpWalletDivisionRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,
@@ -181,7 +181,7 @@ fn make_ctx_and_session() -> (ServerContext, SessionState, i64, i64, i64) {
     let ctx = ServerContext::with_sde_and_repository(
         Arc::new(sde),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001i64;
     let corp_id = 98_600_001i64;
     let station_id = 60_003_760i64;

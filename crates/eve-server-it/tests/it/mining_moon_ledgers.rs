@@ -163,7 +163,7 @@ pub(crate) fn decode_crowset_rows(rep: &PyRep) -> Vec<Vec<PyRep>> {
 async fn test_mn10_survey_scanner() {
     // parity: feat:modules.survey-scanner, feat:mining.survey-scan, rpc:miningScanMgr.perform_scan
     eve_testkit::attest(&["feat:modules.survey-scanner", "feat:mining.survey-scan"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;
@@ -233,7 +233,7 @@ async fn test_mn10_survey_scanner() {
 async fn test_mn11_compression_space_and_structure_and_gas() {
     // parity: feat:mining.compression-space, feat:mining.compression-structure, feat:mining.gas-decompression, rpc:inSpaceCompressionMgr.CompressItemInSpace, rpc:structureCompressionMgr.CompressItemInStructure, rpc:structureCompressionMgr.DecompressGasInStructure, rpc:structureCompressionMgr.GetMyGasDecompressionEfficiency
     eve_testkit::attest(&["feat:mining.compression-space", "feat:mining.compression-structure", "feat:mining.gas-decompression"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;
@@ -451,7 +451,7 @@ async fn test_mn13_moon_survey_probes_launch_alignment_and_resources() {
         "feat:mining.moon-ore-types",
         "feat:mining.moon-ore-class-by-security",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;
@@ -656,7 +656,7 @@ async fn test_mn13_mn14_mn16_moon_mining_probes_jackpot_decay_and_ledger() {
         "feat:mining.metenox",
         "feat:mining.corp-ledger",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;
@@ -978,7 +978,7 @@ async fn test_mn13_mn14_mn16_moon_mining_probes_jackpot_decay_and_ledger() {
 
 #[tokio::test]
 async fn test_observer_ledger_scoped_to_origin_moon_refinery_only() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
@@ -1252,7 +1252,7 @@ async fn test_mn12_c6_reprocessing_yield_tax_modules_and_structure() {
         "feat:mining.upwell-refinery-base-yield",
         "feat:structures.reprocessing-rig-security-multipliers",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut session = setup_test_session(&ctx, char_id).await;

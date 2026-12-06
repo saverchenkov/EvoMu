@@ -129,7 +129,7 @@ async fn test_exploration_hacking_coherence_strength_and_node_network() {
         "feat:exploration.hacking-node-network",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -346,7 +346,7 @@ async fn test_exploration_hack_failure_container_explosion() {
     // parity: feat:exploration.hack-failure-container-explosion
     eve_testkit::attest(&["feat:exploration.hack-failure-container-explosion"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -625,7 +625,7 @@ async fn test_probe_scanning_ranges_deviation_expiry_classes_thresholds_and_leve
         "feat:scanning.signature-strength-levels",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (sys_id, launcher_id) = (30_000_142u32, 610_000_010i64);
@@ -884,7 +884,7 @@ async fn test_exploration_hacking_grid_coherence_strength_and_second_fail_explos
         "feat:exploration.hacking-node-network",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let wh_sys_id = 31_000_005u32;
@@ -1050,7 +1050,7 @@ async fn test_wormhole_decay_stages_propulsion_mass_collapse_and_static_respawn(
         "feat:wormholes.mass-reduction-and-destabilization",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (wh_sys_id, dest_sys_id) = (31_000_240u32, 31_000_028u32);
@@ -1140,7 +1140,7 @@ async fn test_wormhole_system_phenomena_dogma_modifiers_and_hud() {
         "feat:dogma.wormhole-phenomena-effects",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -1333,7 +1333,7 @@ fn build_controlled_v24_board() -> Vec<HackingTileState> {
 // ============================================================================
 #[tokio::test]
 async fn test_hacking_node_types_analyzer_stats_and_v24_combat() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let analyzer_id = 750_001_010i64;
@@ -1525,7 +1525,7 @@ async fn test_hacking_node_types_analyzer_stats_and_v24_combat() {
 // ============================================================================
 #[tokio::test]
 async fn test_hacking_failure_outcomes_and_core_kill_loot_spew() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let relic_analyzer_id = 750_002_010i64;
@@ -1676,7 +1676,7 @@ async fn test_ghost_blast_radius_cutoff_and_utility_range_cloak_tile_guards() {
     // parity: feat:pve.ghost-sites
     eve_testkit::attest(&["feat:pve.ghost-sites"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let bystander_ship_id = 750_009_002i64;
@@ -1954,7 +1954,7 @@ async fn test_pve_data_relic_hacking_minigame_and_loot_spew() {
         "rpc:hackingMgr.UsedUtilityElement",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let (mut sess, char_id, _ship_id) = build_space_pilot(&ctx, 8103, 30_000_142, 587, DVec3::ZERO, 50_000.0, true).await;
     ctx.db.with_mut_snapshot(|snap| {
@@ -2155,7 +2155,7 @@ async fn test_pve_ghost_sites_sleeper_caches_and_wormhole_sites() {
         "feat:pve.sleeper-caches",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (mut sess, char_id, ship_id) = build_space_pilot(&ctx, 8104, 30_000_142, 587, DVec3::ZERO, 50_000.0, true).await;
@@ -2365,7 +2365,7 @@ async fn test_pve_ghost_sites_sleeper_caches_and_wormhole_sites() {
 // ============================================================================
 #[tokio::test]
 async fn test_pve_abyssal_deadspace_pocket_gates_weather_and_tiers() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (mut sess, char_id, ship_id) = build_space_pilot(&ctx, 8106, 30_002_813, 587, DVec3::ZERO, 50_000.0, true).await;
@@ -2548,7 +2548,7 @@ async fn traverse_and_win_hack(ctx: &ServerContext, sess: &mut SessionState, cha
 /// an expedition entry with destination system, expiry timer, and bookmark.
 #[tokio::test]
 async fn test_pve_escalation_npc_destruction_triggers_expedition() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142; // Jita
     let (_sess, char_id, _ship_id) = build_space_pilot(&ctx, 77_001, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
 
@@ -2627,7 +2627,7 @@ async fn test_pve_escalation_npc_destruction_triggers_expedition() {
 /// Tests multi-step expedition progression, client RPC querying, and completion.
 #[tokio::test]
 async fn test_pve_expedition_multi_step_progression_and_rpcs() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let (mut sess, char_id, _ship_id) = build_space_pilot(&ctx, 77_002, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
 
@@ -2704,7 +2704,7 @@ async fn test_pve_expedition_multi_step_progression_and_rpcs() {
 #[tokio::test]
 async fn test_pve_ghost_site_timer_and_detonation_mechanics() {
     // parity: feat:pve.ghost-sites
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let (mut sess, char_id, ship_id) = build_space_pilot(&ctx, 77_003, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
     let kw = HashMap::new();
@@ -2817,7 +2817,7 @@ async fn test_pve_ghost_site_timer_and_detonation_mechanics() {
 #[tokio::test]
 async fn test_pve_sleeper_cache_tiers_hazards_and_rift_passage() {
     // parity: feat:pve.sleeper-caches
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let (mut sess, char_id, frigate_ship_id) = build_space_pilot(&ctx, 77_004, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
     let kw = HashMap::new();
@@ -2919,7 +2919,7 @@ async fn test_pve_sleeper_cache_tiers_hazards_and_rift_passage() {
 #[tokio::test]
 async fn test_petitioner_may_petition_codes() {
     // parity: rpc:petitioner.MayPetition
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, _char_id, _ship_id) = build_space_pilot(&ctx, 77_005, 30_000_142, 587, DVec3::ZERO, 50_000.0, true).await;
     let kw = HashMap::new();
 
@@ -2998,7 +2998,7 @@ async fn test_petitioner_may_petition_codes() {
 #[tokio::test]
 async fn test_pve_combat_anomalies_regional_spawns_and_loot() {
     // parity: feat:pve.combat-anomalies
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142; // Jita (Guristas)
     let (_sess, char_id, _ship_id) = build_space_pilot(&ctx, 77_009, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
     ensure_system_pve_sites_seeded(&ctx, sys_id).await;
@@ -3056,7 +3056,7 @@ async fn test_pve_combat_anomalies_regional_spawns_and_loot() {
 #[tokio::test]
 async fn test_petitioner_get_category_properties_keyvals() {
     // parity: rpc:petitioner.GetCategoryProperties
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let (mut sess, _char_id, _ship_id) = build_space_pilot(&ctx, 77_006, sys_id, 587, DVec3::ZERO, 50_000.0, true).await;
     let kw = HashMap::new();

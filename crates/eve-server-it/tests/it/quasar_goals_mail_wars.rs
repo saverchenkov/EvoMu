@@ -56,7 +56,7 @@ async fn test_quasar_corporation_goals_complete() {
         "quasar:eveProto/generated/eve_public/corporationgoal/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sess = make_auth_session(105, 1, 90000001, 98000001);
@@ -277,7 +277,7 @@ async fn test_quasar_corporation_goals_complete() {
 
 #[tokio::test]
 async fn test_quasar_mail_calendar_contacts_standings_complete() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sess = make_auth_session(107, 1, 90000001, 98000001);
@@ -306,7 +306,7 @@ async fn test_quasar_mail_calendar_contacts_standings_complete() {
 
 #[tokio::test]
 async fn test_quasar_wars_tags_bookmarks_fleet_medal_security_complete() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {

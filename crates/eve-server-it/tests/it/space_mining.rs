@@ -30,7 +30,7 @@ fn shared_demo_snapshot() -> eve_db::WorldStateSnapshot {
 fn fast_demo_ctx() -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = shared_demo_snapshot());
-    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 #[tokio::test]

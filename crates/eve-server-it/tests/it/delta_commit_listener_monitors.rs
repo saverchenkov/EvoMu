@@ -8,7 +8,7 @@ use eve_server::router::cache_notifications::{
 };
 use eve_server::router::delta_commit_listener::is_industry_monitor_covered;
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::handle_industry_job_queries;
+use eve_server_economy::services::industry_pi::handle_industry_job_queries;
 use eve_server::services::notify_emitters_character_services::{
     emit_industry_materials_consumed, save_industry_material_monitors, IndustryMaterialMonitorSub,
 };
@@ -100,7 +100,7 @@ fn suppressed_on_item_change_args(
 
 #[test]
 fn outside_dispatch_suppressed_commit_invalidates_covered_industry_monitor() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (char_id, station_id, mon_id, trit_id) =
         (90_000_001_i64, 60_003_760_i64, 88_901_i64, 995_931_201_i64);
     setup_monitored_char_and_tritanium(&ctx, char_id, station_id, &[mon_id], trit_id);
@@ -162,7 +162,7 @@ fn outside_dispatch_suppressed_commit_invalidates_covered_industry_monitor() {
 
 #[tokio::test]
 async fn dispatch_suppressed_commit_and_transition_invalidate_covered_monitors() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (char_id, station_id, mon_id, trit_id) =
         (90_000_001_i64, 60_003_760_i64, 88_902_i64, 995_931_202_i64);
     setup_monitored_char_and_tritanium(&ctx, char_id, station_id, &[mon_id], trit_id);
@@ -264,7 +264,7 @@ async fn dispatch_suppressed_commit_and_transition_invalidate_covered_monitors()
 
 #[tokio::test]
 async fn disconnect_job_and_clear_notifications_prune_covered_monitors() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (char_id, station_id, mon_a, mon_b, trit_id) =
         (90_000_001_i64, 60_003_760_i64, 88_903_i64, 88_904_i64, 995_931_203_i64);
     let uid = setup_monitored_char_and_tritanium(

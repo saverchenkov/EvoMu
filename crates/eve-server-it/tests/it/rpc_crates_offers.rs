@@ -63,7 +63,7 @@ async fn test_crate_service_lifecycle_and_loot_claims() {
     // parity: rpc:crateService.GetCrateLocation
     // parity: rpc:crateService.OpenCrate
     // parity: rpc:crateService.PeekInsideFixedCrate
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -446,7 +446,7 @@ async fn test_contextual_offers_telemetry_tracking() {
     // parity: rpc:contextualOfferMgr.TrackOfferPurchased
     // parity: rpc:contextualOfferMgr.TrackOfferPurchasedSeen
     // parity: rpc:contextualOfferMgr.TrackOfferSeen
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
     let offer_id = 701i64;
@@ -548,7 +548,7 @@ async fn test_contextual_offers_telemetry_tracking() {
     // parity: rpc:FastCheckoutService.IsFastCheckoutEnabledForUser
 #[tokio::test]
 async fn test_fast_checkout_service_configuration_and_disablement() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
     let user_id = sess.user_id.expect("user_id on pilot session");
@@ -571,7 +571,7 @@ async fn test_fast_checkout_service_configuration_and_disablement() {
 
     // 2. Enable FastCheckout for user, seed catalog PLEX offer and quick-pay token
     common::seed_fast_checkout_plex_offer(&ctx, user_id, 1001, 110, 499);
-    eve_server::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, user_id, true);
+    eve_server_economy::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, user_id, true);
     let is_enabled_after = rpc(&ctx, &mut sess, "FastCheckoutService", "IsFastCheckoutEnabledForUser", &[])
         .await
         .expect("IsFastCheckoutEnabledForUser enabled");
@@ -588,19 +588,19 @@ async fn test_fast_checkout_service_configuration_and_disablement() {
     let PyRep::List(plex_offers) = plex_offers_rep else { panic!("Expected List for plex offers"); };
     assert!(!plex_offers.is_empty(), "Must return catalog-backed PLEX offers");
 
-    let cached_token = eve_server::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id).cached_session_token;
+    let cached_token = eve_server_economy::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id).cached_session_token;
     assert!(cached_token.is_none(), "GetOffersForUser must not persist cached session token");
 
     // 4. ClearFastCheckoutCacheForUser clears pre-existing cached session state
-    let mut seeded_state = eve_server::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id);
+    let mut seeded_state = eve_server_economy::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id);
     seeded_state.cached_session_token = Some("legacy-cached-token".into());
-    eve_server::services::fast_checkout_and_activity::save_user_fast_checkout_state(&ctx, user_id, &seeded_state);
+    eve_server_economy::services::fast_checkout_and_activity::save_user_fast_checkout_state(&ctx, user_id, &seeded_state);
     let clear_rep = rpc(&ctx, &mut sess, "FastCheckoutService", "ClearFastCheckoutCacheForUser", &[])
         .await
         .expect("ClearFastCheckoutCacheForUser");
     assert_eq!(clear_rep, PyRep::None);
 
-    let cleared_token = eve_server::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id).cached_session_token;
+    let cleared_token = eve_server_economy::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id).cached_session_token;
     assert!(cleared_token.is_none(), "Cached session token must be cleared");
 
     // 5. BuyOffer: validate offer ID, user credentials, and process transaction

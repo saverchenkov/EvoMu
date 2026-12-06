@@ -109,7 +109,7 @@ fn poll_notice_names(ctx: &ServerContext, sess: &SessionState) -> Vec<String> {
 async fn test_quasar_batch2_freelance_projects_and_item_delivery_e2e() {
     // Regression only; freelance rows are attested by the live player-session suite in quasar_freelance_and_corporation_live.rs.
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let _reg = QuasarDescriptorRegistry::open_default().expect("quasar descriptors");
     let now = ctx.now_unix();
@@ -280,7 +280,7 @@ async fn test_quasar_batch2_freelance_projects_and_item_delivery_e2e() {
 #[tokio::test]
 async fn test_quasar_batch2_payment_schedules_and_tokens_e2e() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default().expect("quasar descriptors");
     let now = ctx.now_unix();
@@ -408,7 +408,7 @@ async fn test_quasar_batch2_payment_schedules_and_tokens_e2e() {
 #[tokio::test]
 async fn test_quasar_batch2_store_catalog_and_target_audience_e2e() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|s| {
         s.quasar_commerce.nes_store_catalog = None;

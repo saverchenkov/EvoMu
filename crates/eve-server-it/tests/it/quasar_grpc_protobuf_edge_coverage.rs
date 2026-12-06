@@ -227,7 +227,7 @@ fn frame_compressed(flag: u8, payload: &[u8]) -> Bytes {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_grpc_h2c_transport_auth_and_compression_edges() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -447,7 +447,7 @@ async fn quasar_grpc_h2c_transport_auth_and_compression_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_gateway_routing_spoof_idempotency_hijack_and_internal_edges() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let unauth = unauth_session();
@@ -672,7 +672,7 @@ async fn quasar_gateway_routing_spoof_idempotency_hijack_and_internal_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_career_and_daily_goals_validation_and_claim_edges() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let no_char = no_char_session(1);
@@ -862,7 +862,7 @@ async fn quasar_career_and_daily_goals_validation_and_claim_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_cosmetics_drafts_skinr_and_market_edge_paths() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let s1 = player_session(1, 90_000_001, 1_000_125);
@@ -1096,7 +1096,7 @@ async fn quasar_cosmetics_drafts_skinr_and_market_edge_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_campaigns_goals_seasons_and_progression_edge_paths() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let s1 = player_session(1, 90_000_001, 1_000_125);
@@ -1253,7 +1253,7 @@ async fn quasar_campaigns_goals_seasons_and_progression_edge_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_entitlements_fulcrum_corps_and_freelance_edge_paths() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let unauth = unauth_session();
@@ -1426,7 +1426,7 @@ async fn quasar_entitlements_fulcrum_corps_and_freelance_edge_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_player_social_comms_chat_mail_contacts_and_war_edges() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let s1 = player_session(1, 90_000_001, 1_000_125);
@@ -1537,7 +1537,7 @@ async fn quasar_player_social_comms_chat_mail_contacts_and_war_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_achievements_sovereignty_fw_and_insurgency_edge_paths() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let s1 = player_session(1, 90_000_001, 1_000_125);

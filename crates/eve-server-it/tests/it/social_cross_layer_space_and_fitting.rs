@@ -31,6 +31,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn test_ctx() -> ServerContext {
     ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::with_demo_seed()))
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
@@ -317,6 +318,7 @@ async fn sqlite_restart_select_character_reconnects_pod_into_space() {
     let sde = Arc::clone(&base_ctx.sde);
     let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), repo)
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142_u32;
     let victim = 90_000_001_i64;
@@ -385,6 +387,7 @@ async fn sqlite_restart_select_character_reconnects_pod_into_space() {
     let restarted_repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
     let restarted_ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), restarted_repo)
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let restarted_sys = restarted_ctx.systems.get_or_spawn(sys_id);
     assert!(
@@ -1086,7 +1089,7 @@ async fn cspa_charges_and_character_notes_roundtrip() {
 
 #[tokio::test]
 async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (player_uid, player_cid) = ctx.db.with_snapshot(|snap| {
         let ch = snap.characters.values().next().expect("seeded player character");
         (ch.user_id, ch.character_id)
@@ -1903,6 +1906,7 @@ async fn reprocess_stale_station_or_structure_output_hangar_and_guards_1563() {
     let ctx = TestContext::from_server(
         TestContext::with_sde_and_repository_rate_budget_disabled(sde, db)
             .into_server()
+            .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
             .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
 
@@ -2248,6 +2252,7 @@ async fn reprocess_stale_station_or_structure_output_hangar_and_guards_1563() {
 #[tokio::test]
 async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_destroys_nothing() {
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()))
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let base_now = 1_780_000_000_u64;
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(base_now)));

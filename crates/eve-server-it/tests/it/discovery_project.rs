@@ -50,7 +50,7 @@ async fn rpc(
 
 #[tokio::test]
 async fn test_fast_checkout_offers_and_buy_remediation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Unauthenticated call fails with Unauthorized
@@ -362,7 +362,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
 
 #[tokio::test]
 async fn test_project_discovery_authentic_tasks_and_bonus_samples() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut scenario = build_discovery_pilot(&ctx, "pd_bonus_u1", "demo-secret", "PD Bonus Pilot").await;
@@ -624,7 +624,7 @@ fn varint(m: &WireMessage, field: u32) -> Option<u64> {
 
 #[tokio::test]
 async fn test_project_discovery_end_to_end_flows() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut scenario = build_planet_pilot(&ctx, "pd_e2e", "pd_e2e_u1", "demo-secret", false).await;
     let sess = &mut scenario.actor_mut(0).harness.transport_mut().inner.session;
 
@@ -811,7 +811,7 @@ async fn test_project_discovery_end_to_end_flows() {
 
 #[tokio::test]
 async fn test_quasar_sovereignty_resource_planet_requests() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut scenario = build_planet_pilot(&ctx, "planet_pilot", "planet_pilot_u1", "demo-secret", true).await;
     let actor = scenario.actor_mut(0);
     let (char_id, orig_sys, ship_id) = (actor.character_id, actor.solar_system_id, actor.ship_id.expect("active ship in space"));

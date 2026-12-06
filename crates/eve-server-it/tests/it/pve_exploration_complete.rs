@@ -77,7 +77,7 @@ async fn test_pve_combat_anomalies_waves_and_escalations() {
     // parity: feat:pve.combat-anomalies, rpc:dungeonExplorationMgr.GetMyEscalatingPathDetails
     eve_testkit::attest(&["feat:pve.combat-anomalies"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = create_in_space_session(&ctx, 8101, 30_000_142, 710_001_001, 587).await;
@@ -158,7 +158,7 @@ async fn test_pve_combat_anomalies_waves_and_escalations() {
 // ============================================================================
 #[tokio::test]
 async fn test_pve_combat_signatures_and_ded_complexes_restrictions_and_loot() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
     let kw = HashMap::new();
     let mut sess = create_in_space_session(&ctx, 8102, 30_000_142, 710_001_002, 587).await;
@@ -221,7 +221,7 @@ async fn test_pve_homefront_storms_drifter_hives_triglavian_and_interference() {
     // parity: feat:pve.metaliminal-storms, feat:pve.interference, rpc:map.GetAllRoamingWeatherSystems, rpc:solarsystemInterferenceMgr.GetLocalInterferenceState
     eve_testkit::attest(&["feat:pve.metaliminal-storms", "feat:pve.interference"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ensure_special_sites_spawned(&ctx).await;
     let kw = HashMap::new();
     let mut sess = create_in_space_session(&ctx, 8107, 30_000_142, 710_001_007, 587).await;

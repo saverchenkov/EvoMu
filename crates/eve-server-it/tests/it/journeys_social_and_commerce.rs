@@ -47,7 +47,7 @@ fn bound_id_from_tuple(rep: &PyRep) -> u64 {
 
 #[tokio::test]
 async fn test_journey_local_chat() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -167,7 +167,7 @@ async fn test_journey_local_chat() {
 
 #[tokio::test]
 async fn test_journey_multiplayer_presence() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -249,7 +249,7 @@ async fn test_journey_multiplayer_presence() {
 
 #[tokio::test]
 async fn test_journey_skills_training() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -315,7 +315,7 @@ async fn test_journey_skills_training() {
 
 #[tokio::test]
 async fn test_journey_market_trade() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -451,7 +451,7 @@ async fn test_journey_market_trade() {
 
 #[tokio::test]
 async fn test_journey_contracts() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 

@@ -56,7 +56,7 @@ async fn rpc(
 
 #[tokio::test]
 async fn test_belts_as_balls_depletion_and_respawn() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Spawning asteroid belts as balls in space with ore type/quantity per security band
@@ -174,7 +174,7 @@ async fn test_belts_as_balls_depletion_and_respawn() {
 
 #[tokio::test]
 async fn test_belt_ore_distribution_across_security_bands() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ores_for = |sec: f64, reg: u32| -> Vec<u32> {
         ctx.sde.belt_ores_for_security_and_region(sec, reg).into_iter().map(|t| t.type_id).collect()
     };
@@ -250,7 +250,7 @@ async fn test_belt_ore_distribution_across_security_bands() {
 
 #[tokio::test]
 async fn test_mining_market_ore_mineral_compressed() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. SDE volume and market group verification
@@ -387,7 +387,7 @@ async fn test_mining_market_ore_mineral_compressed() {
 
 #[tokio::test]
 async fn test_mining_goals_from_ledger_events() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = select_pilot(&ctx, 60_003, "demo", "demo-secret", PILOT_1).await;

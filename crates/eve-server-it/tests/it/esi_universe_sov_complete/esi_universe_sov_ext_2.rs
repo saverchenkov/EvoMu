@@ -162,7 +162,7 @@ fn pick_node_for_structure(ctx: &ServerContext, structure_id: i64) -> (i64, u32,
 
 #[tokio::test]
 async fn test_esi_sovereignty_campaigns_reflect_live_command_node_events() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 
@@ -304,7 +304,7 @@ async fn test_esi_incursions_wars_and_single_killmail_reflect_live_state() {
         "feat:esi.wars.war",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();

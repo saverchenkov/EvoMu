@@ -4,36 +4,6 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{FeatureFlagsConfig, ServerConfig, StarterCharacterConfig};
-use crate::router::ServerContext;
-use eve_db::WorldRepository;
-use eve_proto::PyRep;
-use eve_sde::SdeRegistry;
-use std::sync::{Arc, OnceLock};
-
-pub(super) fn shared_sde() -> Arc<SdeRegistry> {
-    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| {
-        Arc::new(SdeRegistry::open(SdeRegistry::default_db_path()).expect("open default SDE"))
-    }))
-}
-
-pub(super) fn test_ctx(free_fast_checkout_plex: bool, starter_plex_balance: i64) -> ServerContext {
-    let db = Arc::new(WorldRepository::with_demo_seed());
-    let mut ctx = ServerContext::with_sde_and_repository(shared_sde(), db);
-    ctx.set_free_fast_checkout_plex(free_fast_checkout_plex);
-    ctx.feature_flags.write().unwrap().starter_plex_balance = starter_plex_balance;
-    ctx
-}
-
-pub(super) fn dict_get<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
-    let PyRep::Dict(entries) = rep else {
-        return None;
-    };
-    entries
-        .iter()
-        .find(|(k, _)| matches!(k, PyRep::String(s) if s == key))
-        .map(|(_, v)| v)
-}
 
 #[test]
 fn config_parses_fast_checkout_and_starter_plex_flags_and_validates_bounds() {

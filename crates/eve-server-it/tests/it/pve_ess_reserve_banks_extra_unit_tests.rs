@@ -67,7 +67,7 @@ fn rnd_access_validation_branches_standing_thresholds_and_rp_formula() {
 
     let db = Arc::new(WorldRepository::new_empty());
     db.provision_gm_account("rnd_extra", "pw", char_id, "RndExtra");
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db.clone()).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     db.with_mut_snapshot(|snap| {
         // 1. Wrong solar system or wrong station -> AgentNotCoLocated
@@ -293,7 +293,7 @@ async fn ess_gate_restrictions_module_checks_autopayout_tiebreak_and_reserve_lin
         }
     });
 
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
 
     // 1. Highsec system returns None for try_activate_ess_acceleration_gate and Ok(()) for bubble checks

@@ -45,7 +45,7 @@ fn fast_new_sqlite_ctx(label: &str) -> (PathBuf, Arc<ServerContext>) {
     std::fs::copy(tmpl, &db_path).expect("copy sqlite template");
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
     let ctx = Arc::new(
-        ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+        ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
             .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );
     (db_path, ctx)
@@ -55,7 +55,7 @@ fn fast_reload_ctx_from_sqlite(ctx: &ServerContext, path: &Path) -> Arc<ServerCo
     ctx.db.save_to_sqlite(path).expect("flush sqlite world");
     let repo = Arc::new(WorldRepository::open_sqlite(path).expect("reopen sqlite world"));
     let ctx2 = Arc::new(
-        ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+        ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
             .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );
     crate::common::pin_clock(&ctx2);

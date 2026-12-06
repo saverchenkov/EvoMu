@@ -127,7 +127,7 @@ pub async fn assert_room_cache_loot(ctx: &ServerContext, char_id: i64, room_idx:
 async fn test_abyssal_deadspace_mechanics_and_collapse_lifecycle() {
     // parity: feat:abyssal.gate-unlock-on-clear, feat:abyssal.timer-collapse-death
     // parity: feat:navigation.abyssal-trace-collapse, feat:navigation.filament-abyssal
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(882_101);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -416,7 +416,7 @@ async fn test_abyssal_deadspace_mechanics_and_collapse_lifecycle() {
 #[tokio::test]
 async fn test_abyssal_hull_rules_and_timer_collapse() {
     // parity: feat:abyssal.timer-collapse-death, feat:navigation.filament-abyssal
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(882_202);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

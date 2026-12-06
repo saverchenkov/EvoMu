@@ -218,7 +218,7 @@ async fn test_quasar_dogma_duel_dungeon_and_dbs() {
     // parity: feat:quasar.duel
     // parity: feat:quasar.dungeon
     // parity: feat:quasar.dynamicbountysystem
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 101, 90_000_001, TEST_CORP_ID);
 
@@ -382,7 +382,7 @@ async fn test_quasar_effect_epicarc_and_factionwarfare() {
     // parity: feat:quasar.effect
     // parity: feat:quasar.epicarc
     // parity: feat:quasar.factionwarfare
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 102, 90_000_001, TEST_CORP_ID);
 
@@ -530,7 +530,7 @@ async fn test_quasar_fighter_fleet_and_fulfillment() {
     // parity: feat:quasar.fighter
     // parity: feat:quasar.fleet
     // parity: feat:quasar.fulfillment
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 103, 90_000_001, TEST_CORP_ID);
 

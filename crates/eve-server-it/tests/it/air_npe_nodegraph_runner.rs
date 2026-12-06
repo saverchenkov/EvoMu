@@ -23,7 +23,7 @@ use glam::DVec3;
 use std::collections::HashMap;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

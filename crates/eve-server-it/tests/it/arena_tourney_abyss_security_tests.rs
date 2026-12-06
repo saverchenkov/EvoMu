@@ -45,7 +45,7 @@ fn make_combat_state(hp: f64) -> CombatState {
 
 #[tokio::test]
 async fn r7_tc_p1_445_proving_grounds_ticket_id_collision_and_partial_stack_leave() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142_u32;
     let now = ctx.now_unix() as i64;
     let ship_ty = ctx.sde.types.get(&587).unwrap();
@@ -206,7 +206,7 @@ async fn r7_tc_p1_445_proving_grounds_ticket_id_collision_and_partial_stack_leav
 
 #[tokio::test]
 async fn r7_tc_p1_446_tournament_ban_phase_and_prematch_referee_gating() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142_u32;
     let red_capt = 91_446_001_i64;
     let blue_capt = 91_446_002_i64;
@@ -304,7 +304,7 @@ async fn r7_tc_p1_446_tournament_ban_phase_and_prematch_referee_gating() {
 
 #[tokio::test]
 async fn r7_tc_p1_447_abyssal_reentry_restores_saved_attrs_and_collapse_pods_all_coop() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let origin_sys = 30_000_142_u32;
     let ship_tid = ctx
         .sde

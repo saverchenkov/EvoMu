@@ -27,7 +27,7 @@ fn is_keyval(rep: &PyRep) -> bool {
 // parity: rpc:insurgencySolarsystem.GetLocalCampaignClientSnapshot
 // parity: rpc:securityMgr.get_modified_systems
 async fn test_fw_insurgency_and_security_mgr() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(28_801);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -209,7 +209,7 @@ async fn test_fw_insurgency_and_security_mgr() {
 // parity: rpc:hackingMgr.QuitHackingAttempt
 // parity: rpc:hackingMgr.UsedUtilityElementOnVirus
 async fn test_killrights_hacking_and_interference() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess1 = SessionState::new(28_901);
     let mut sess2 = SessionState::new(28_902);

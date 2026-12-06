@@ -247,7 +247,7 @@ async fn test_quasar_id_implant_and_login() {
     // parity: feat:quasar.login
     eve_testkit::attest(&["feat:quasar.id", "feat:quasar.implant", "feat:quasar.login"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 7001, 90_000_001, TEST_CORP_ID);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
@@ -363,7 +363,7 @@ async fn test_quasar_industry_and_inventory() {
     // parity: feat:quasar.inventory
     eve_testkit::attest(&["feat:quasar.industry", "feat:quasar.inventory"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 7002, 90_000_001, TEST_CORP_ID);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
@@ -455,7 +455,7 @@ async fn test_quasar_isk_and_killmail() {
     // parity: feat:quasar.killmail
     eve_testkit::attest(&["feat:quasar.isk", "feat:quasar.killmail"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 7003, 90_000_001, TEST_CORP_ID);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
@@ -544,7 +544,7 @@ async fn test_quasar_legal_localization_and_loyaltypoints() {
     // parity: feat:quasar.loyaltypoints
     eve_testkit::attest(&["feat:quasar.legal", "feat:quasar.localization", "feat:quasar.loyaltypoints"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 7004, 90_000_001, TEST_CORP_ID);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");

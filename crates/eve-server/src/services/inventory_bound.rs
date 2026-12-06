@@ -1003,7 +1003,7 @@ pub fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord
     ]
 }
 
-pub(crate) fn get_effective_corp_roles_at_location_in_snap_at(
+pub fn get_effective_corp_roles_at_location_in_snap_at(
     snap: &eve_db::WorldStateSnapshot,
     corp_id: i64,
     char_id: i64,
@@ -1013,7 +1013,7 @@ pub(crate) fn get_effective_corp_roles_at_location_in_snap_at(
     snap.effective_corp_roles_at_db(corp_id, char_id, location_id, now_unix)
 }
 
-pub(crate) fn get_effective_corp_roles_at_location(
+pub fn get_effective_corp_roles_at_location(
     ctx: &ServerContext,
     corp_id: i64,
     char_id: i64,
@@ -1027,7 +1027,7 @@ pub(crate) fn get_effective_corp_roles_at_location(
 
 /// Validates that `char_id` is authorized to take a corporation-owned item `src_item` out of `corp_id`
 /// ownership into a non-corporation inventory (`#385` / `R6-T3-02`, updated `#552`).
-pub(crate) fn validate_corp_source_item_take_access_in_snap(
+pub fn validate_corp_source_item_take_access_in_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,

@@ -56,7 +56,7 @@ async fn setup_pilot(ctx: &ServerContext, char_id: i64) -> SessionState {
 #[tokio::test]
 async fn test_alliance_dictatorial_declare_executor_support_and_persistence() {
     const EXPECTED_MISSING_ERR: &str = "AllianceNotFound";
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut unauth_sess = SessionState::new(995);
     assert!(
         rpc(&ctx, &mut unauth_sess, "allianceRegistry", "GetAlliance", &[])
@@ -229,7 +229,7 @@ async fn test_alliance_dictatorial_declare_executor_support_and_persistence() {
 async fn test_war_registry_bind_and_unbind() {
     // parity: rpc:warRegistry.Bind
     // parity: rpc:warRegistry.Unbind
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut unauth_sess = SessionState::new(998);
     for (svc, meth) in [("warRegistry", "Bind"), ("warRegistry", "Unbind")] {
         assert!(

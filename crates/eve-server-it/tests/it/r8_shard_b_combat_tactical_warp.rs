@@ -100,7 +100,7 @@ async fn spawn_ship(
 
 #[tokio::test]
 async fn r8b_494_495_cloak_warp_combat_guards_and_drone_locks_ecm_death_pipeline() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let (sys_id, c1, c2) = (30_004_759_u32, 90_000_001_i64, 90_000_002_i64);
@@ -253,7 +253,7 @@ async fn r8b_494_495_cloak_warp_combat_guards_and_drone_locks_ecm_death_pipeline
 
 #[tokio::test]
 async fn r8b_496_single_target_doomsday_locks_eligibility_immobilization_and_pvp_timer() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let (null_sys, c_titan, c_vic) = (30_004_759_u32, 90_000_001_i64, 90_000_002_i64);
@@ -350,7 +350,7 @@ async fn r8b_496_single_target_doomsday_locks_eligibility_immobilization_and_pvp
 
 #[tokio::test]
 async fn r8b_497_520_store_vessel_guards_kinematics_and_agency_warp_interdiction() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let (sys_id, c1, c2) = (30_004_759_u32, 90_000_001_i64, 90_000_002_i64);

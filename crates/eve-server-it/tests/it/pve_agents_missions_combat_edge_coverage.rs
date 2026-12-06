@@ -217,7 +217,7 @@ fn find_filament_type(ctx: &ServerContext, prefix: &str) -> u32 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_abyssal_deployment_gates_and_in_pocket_restrictions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let t0_calm = find_filament_type(&ctx, "Tranquil ");
@@ -461,7 +461,7 @@ async fn edge_abyssal_deployment_gates_and_in_pocket_restrictions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_ess_main_and_reserve_bank_validation_and_gates() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let null_sys = find_nullsec_system(&ctx);
@@ -739,7 +739,7 @@ async fn edge_ess_main_and_reserve_bank_validation_and_gates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_agent_missions_colocation_standing_alpha_clone_and_actions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut gm = gm_pilot_in_space(&ctx, 5505, 95_500_005, TYPE_TRISTAN, SYS_JITA).await;
@@ -965,7 +965,7 @@ async fn edge_agent_missions_colocation_standing_alpha_clone_and_actions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_research_locator_epic_arc_and_lp_store_errors() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut gm = gm_pilot_in_space(&ctx, 5506, 95_500_006, TYPE_TRISTAN, SYS_JITA).await;
@@ -1316,7 +1316,7 @@ async fn edge_research_locator_epic_arc_and_lp_store_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_crimewatch_safety_duel_and_killright_validation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut p1 = gm_pilot_in_space(&ctx, 5508, 95_500_008, TYPE_TRISTAN, SYS_JITA).await;
@@ -1503,7 +1503,7 @@ async fn edge_crimewatch_safety_duel_and_killright_validation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_targeting_ammo_loading_and_weapon_overload_errors() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut p1 = gm_pilot_in_space(&ctx, 5510, 95_500_010, TYPE_TRISTAN, SYS_JITA).await;
@@ -1898,7 +1898,7 @@ async fn edge_targeting_ammo_loading_and_weapon_overload_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_probe_scanning_and_dscan_validation_and_rbac() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     // Non-GM docked player cannot query remote system scanMgr
@@ -2085,7 +2085,7 @@ async fn edge_probe_scanning_and_dscan_validation_and_rbac() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_hacking_minigame_validation_and_wormhole_cyno_filament_errors() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut gm = gm_pilot_in_space(&ctx, 5514, 95_500_014, TYPE_TRISTAN, SYS_JITA).await;

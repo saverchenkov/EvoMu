@@ -21,7 +21,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_proto::PyRep;
 use eve_server::formulas::try_compute_manufacturing_material_qty;
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::load_job_cost_meta;
+use eve_server_economy::services::industry_pi::load_job_cost_meta;
 use eve_server::world_seeder::seed_full_market_catalog;
 use std::sync::{Arc, OnceLock};
 
@@ -43,7 +43,7 @@ fn fast_full_market_ctx_with_rate_limit(
             Arc::clone(sde),
             db,
             policy,
-        ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+        ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .into_server()
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );

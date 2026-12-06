@@ -86,7 +86,7 @@ async fn test_lp_store_mgr_get_available_offers() {
         "rpc:LPStoreMgr.GetAvailableOffersFromCorp",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Negative 1: unauthenticated session rejected
@@ -226,7 +226,7 @@ async fn test_lp_store_mgr_take_offer_for_character() {
         "feat:lp.lp-store-buy",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 
@@ -455,7 +455,7 @@ async fn test_lp_store_mgr_take_offer_notifications_character_and_corporation() 
         "rpc:LPStoreMgr.TakeOfferForCorporation",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 
@@ -482,7 +482,7 @@ async fn test_lp_store_mgr_take_offer_notifications_character_and_corporation() 
 
         let mut corp_lp = HashMap::new();
         corp_lp.insert(CALDARI_NAVY_CORP, 20_000);
-        eve_server::services::lp_store::save_corp_lp_balances(snap, CORP_ID, &corp_lp);
+        eve_server_economy::services::lp_store::save_corp_lp_balances(snap, CORP_ID, &corp_lp);
 
         snap.items
             .retain(|_, it| !(it.type_id == IRON_CHARGE_S_TYPE_ID && (it.owner_id == CHAR_ID || it.owner_id == CORP_ID)));
@@ -701,7 +701,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
     // parity: rpc:LPStoreMgr.TakeOfferForCorporation
     eve_testkit::attest(&["rpc:LPStoreMgr.TakeOfferForCorporation"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 
@@ -735,7 +735,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
         let mut corp_lp = HashMap::new();
         corp_lp.insert(CALDARI_NAVY_CORP, 60_000);
         corp_lp.insert(PARAGON_CORP, 7_500);
-        eve_server::services::lp_store::save_corp_lp_balances(snap, CORP_ID, &corp_lp);
+        eve_server_economy::services::lp_store::save_corp_lp_balances(snap, CORP_ID, &corp_lp);
         snap.items
             .retain(|_, it| !(it.owner_id == CORP_ID && it.type_id == IRON_CHARGE_S_TYPE_ID));
     });
@@ -848,7 +848,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
     let corp_delivered_id = k_i64(&res_corp, "deliveredItemID").expect("deliveredItemID");
 
     ctx.db.with_snapshot(|snap| {
-        let corp_lp = eve_server::services::lp_store::load_corp_lp_balances(snap, CORP_ID);
+        let corp_lp = eve_server_economy::services::lp_store::load_corp_lp_balances(snap, CORP_ID);
         assert_eq!(corp_lp.get(&CALDARI_NAVY_CORP).copied(), Some(52_800));
 
         let corp = snap.corporations.get(&CORP_ID).unwrap();
@@ -922,7 +922,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
         assert_eq!(it.owner_id, CORP_ID);
         assert_eq!(it.type_id, 72_964);
         assert_eq!(it.flag, InventoryFlag::CorpDeliveries);
-        let corp_lp = eve_server::services::lp_store::load_corp_lp_balances(snap, CORP_ID);
+        let corp_lp = eve_server_economy::services::lp_store::load_corp_lp_balances(snap, CORP_ID);
         assert_eq!(corp_lp.get(&PARAGON_CORP).copied(), Some(2_500));
     });
 }

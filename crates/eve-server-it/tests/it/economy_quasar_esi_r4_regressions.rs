@@ -61,7 +61,7 @@ fn make_quasar_sess(session_id: u64, user_id: u64, char_id: i64, role: u64) -> S
 
 #[tokio::test]
 async fn test_r4_188_character_transfer_blocks_paused_jobs_corp_orders_and_consent_mismatch() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let sess = make_quasar_sess(18801, 1, char_id, 0);
     let now = ctx.now_unix();
@@ -210,7 +210,7 @@ async fn test_r4_188_character_transfer_blocks_paused_jobs_corp_orders_and_conse
 
 #[tokio::test]
 async fn test_r4_189_entitlement_redeem_rolls_back_on_second_stack_overflow() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let admin_sess = make_quasar_sess(18901, 1, char_id, u64::MAX);
     let user_sess = make_quasar_sess(18902, 1, char_id, 0);
@@ -321,7 +321,7 @@ async fn test_r4_189_entitlement_redeem_rolls_back_on_second_stack_overflow() {
 #[tokio::test]
 async fn test_r4_190_plex_store_validates_recipient_before_deducting_plex_and_allows_free_offers()
 {
-    let mut ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let mut ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let now = ctx.now_unix();
 
     // Seed 500 PLEX for user 1, a paid offer 9189 (100 PLEX), and a free (0-PLEX) offer 9190 in catalog
@@ -432,7 +432,7 @@ async fn test_r4_190_plex_store_validates_recipient_before_deducting_plex_and_al
 
 #[tokio::test]
 async fn test_r4_191_corp_goal_close_and_delete_require_director_role_bit() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ceo_id = 90_000_001;
     let non_dir_id = 90_000_002;
     let ceo_sess = make_quasar_sess(19101, 1, ceo_id, 0);
@@ -523,7 +523,7 @@ async fn test_r4_191_corp_goal_close_and_delete_require_director_role_bit() {
 
 #[tokio::test]
 async fn test_r4_192_personal_contracts_excluded_from_corp_contract_queries() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(19201);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -651,7 +651,7 @@ async fn test_r4_192_personal_contracts_excluded_from_corp_contract_queries() {
 
 #[tokio::test]
 async fn test_r4_193_contract_deposit_refunds_and_unbid_corp_auction_item_return() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = SessionState::new(19301);
     let mut sess2 = SessionState::new(19302);
     login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;
@@ -797,7 +797,7 @@ async fn test_r4_193_contract_deposit_refunds_and_unbid_corp_auction_item_return
 
 #[tokio::test]
 async fn test_r4_194_take_offer_for_corporation_deducts_analysis_kredits() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(19401);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -837,7 +837,7 @@ async fn test_r4_194_take_offer_for_corporation_deducts_analysis_kredits() {
         corp.wallet_divisions[0].balance = IskCents::from_isk(10_000_000);
         snap.corporations.insert(corp_id, corp);
         snap.corp_lp_balances.insert((corp_id, npc_corp), 50_000);
-        let offers = vec![eve_server::services::lp_store::LPOffer {
+        let offers = vec![eve_server_economy::services::lp_store::LPOffer {
             offer_id,
             corp_id: npc_corp,
             type_id: 34,
@@ -876,7 +876,7 @@ async fn test_r4_194_take_offer_for_corporation_deducts_analysis_kredits() {
 
 #[tokio::test]
 async fn test_r4_195_paused_industry_job_keeps_blueprint_item_locked() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let bp_id = 770_195_001i64;
     let now = ctx.now_unix();
 
@@ -909,7 +909,7 @@ async fn test_r4_195_paused_industry_job_keeps_blueprint_item_locked() {
 
 #[tokio::test]
 async fn test_r4_196_get_blueprint_data_rejects_unowned_foreign_blueprint_item() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(19601);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -974,7 +974,7 @@ async fn test_r4_196_get_blueprint_data_rejects_unowned_foreign_blueprint_item()
 
 #[tokio::test]
 async fn test_r4_197_esi_calendar_blocks_uninvited_rsvp_and_allows_corp_event_access() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let c1 = 90_000_001;
     let c2 = 90_000_002;
     let stranger = 90_000_099;

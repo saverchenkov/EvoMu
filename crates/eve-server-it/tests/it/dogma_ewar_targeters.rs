@@ -153,7 +153,7 @@ async fn stop_undocked_ship(
 async fn test_dg5_targeting_state_machine_sensor_strength_and_ewar() {
     // parity: plan:DG-5, feat:dogma.targeting-ships-sensor-strength, feat:modules.ecm, feat:modules.burst-jammer, feat:modules.sensor-dampener, feat:modules.tracking-disruptor, feat:modules.target-painter, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:dogma.targeting-ships-sensor-strength", "feat:modules.ecm", "feat:modules.burst-jammer", "feat:modules.sensor-dampener", "feat:modules.tracking-disruptor", "feat:modules.target-painter"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4103);
@@ -622,7 +622,7 @@ async fn test_dg5_targeting_state_machine_sensor_strength_and_ewar() {
 
 #[tokio::test]
 async fn test_targeted_ecm_no_zero_time_reroll_and_early_stop_clears_jam() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4104);

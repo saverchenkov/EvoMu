@@ -112,7 +112,7 @@ async fn test_quasar_cdn_client_and_constellation() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("open descriptor registry");
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sess = make_session(701, 1001, 90_000_001, 1_000_001);
 
@@ -301,7 +301,7 @@ async fn test_quasar_contact_container_and_content() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("open descriptor registry");
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let sess = make_session(702, 1002, char_id, 1_000_001);
@@ -421,7 +421,7 @@ async fn test_quasar_contextualoffer_contract_csat_and_deadspace() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("open descriptor registry");
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sess = make_session(703, 1003, 90_000_003, 1_000_001);
 

@@ -38,9 +38,8 @@ pub use crate::domain::structure_acl::{
     SETTING_REACTION_BIOCHEMICAL_TAX, SETTING_REACTION_COMPOSITE_TAX,
     SETTING_REACTION_HYBRID_TAX, SETTING_REPROCESSING_TAX, SETTING_RESEARCH_TAX,
 };
-pub(crate) use crate::domain::structure_acl::is_structure_market_online;
-#[cfg(test)]
-pub(crate) use crate::domain::structure_acl::resolve_structure_broker_rate;
+pub use crate::domain::structure_acl::is_structure_market_online;
+pub use crate::domain::structure_acl::resolve_structure_broker_rate;
 
 fn structure_access_err_to_rpc(err: crate::domain::structure_acl::StructureServiceAccessError) -> BridgeRpcError {
     match err {

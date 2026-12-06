@@ -367,7 +367,7 @@ fn test_dogma_heat_rack_thermodynamics_and_skills() {
 #[tokio::test]
 async fn test_dogma_wormhole_phenomena_effects_and_system_classes() {
     eve_testkit::attest(&["feat:dogma.wormhole-phenomena-effects"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let expected_pos = [1.30, 1.44, 1.58, 1.72, 1.86, 2.00];
     let expected_neg = [0.85, 0.78, 0.71, 0.64, 0.57, 0.50];
@@ -568,7 +568,7 @@ fn new_ctx() -> ServerContext {
             .expect("open evomu_sde.sqlite"),
     );
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn seed_item(ctx: &ServerContext, item_id: i64, type_id: u32, owner_id: i64, location_id: i64, flag: InventoryFlag, quantity: i32, singleton: bool) {

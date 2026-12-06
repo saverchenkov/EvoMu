@@ -65,8 +65,34 @@ fn shared_sde() -> Arc<SdeRegistry> {
     Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
 }
 
+fn test_cancel_open_trades_for_character(ctx: &ServerContext, char_id: i64) {
+    let cancelled = ctx.db.with_mut_snapshot(|snap| {
+        crate::router::session_transition::cancel_open_trades_for_character_in_snap(snap, char_id)
+    });
+    for (trade_id, char_a, char_b) in cancelled {
+        ctx.release_bound_objects_for_object("trademgr", trade_id);
+        for party in [char_a, char_b] {
+            ctx.emit_typed(
+                crate::router::NotificationTarget::Character(party),
+                crate::router::notify_registry::OnTradeCancel {
+                    container_id: trade_id,
+                },
+            );
+        }
+    }
+}
+
+static TEST_TRADE_TEARDOWN_REGISTRATIONS: &[TeardownHookRegistration] = &[TeardownHookRegistration {
+    id: TeardownHookId::CancelOpenTradesForCharacter,
+    handler: TeardownHookHandler::CancelOpenTrades(test_cancel_open_trades_for_character),
+}];
+
 fn test_ctx() -> ServerContext {
     ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::new_empty()))
+        .with_service_layer_bundle(
+            crate::router::service_layer_bundle::ServiceLayerBundle::new("test_trade_teardown")
+                .with_teardown_registrations(TEST_TRADE_TEARDOWN_REGISTRATIONS),
+        )
 }
 
 fn jita_station_and_sys(ctx: &ServerContext) -> (u32, i64) {

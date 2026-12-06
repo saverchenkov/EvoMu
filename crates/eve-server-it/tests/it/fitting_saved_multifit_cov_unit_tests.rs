@@ -14,14 +14,14 @@ use std::sync::{Arc, OnceLock};
 
 fn full_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| Arc::clone(&ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde)))
+    Arc::clone(SDE.get_or_init(|| Arc::clone(&ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde)))
 }
 
 fn setup_insurance_fixture() -> (ServerContext, i64, i64, i64, i64, i64, i64) {
     let ctx = ServerContext::with_sde_and_repository(
         full_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
     .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
 
     let char_id = 96_610_001i64;

@@ -14,7 +14,7 @@ async fn call(ctx: &ServerContext, s: &mut SessionState, svc: &str, m: &str, a: 
 
 #[tokio::test]
 async fn test_warp_vector_item() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p = common::gm_pilot_in_space(&ctx, 1, P1, 606, 30_000_142).await;
     let ship_id = p.ship_id;
     let sys_id = 30_000_142;
@@ -34,7 +34,7 @@ async fn test_warp_vector_item() {
 
 #[tokio::test]
 async fn test_pochven_wormhole_scan_and_jump() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let sigs = eve_server::services::space_destiny::space_pochven_wormholes::pochven_static_wormholes(&ctx.sde, 30_000_142, 1, 1234567);
     assert_eq!(sigs.len(), 2);
@@ -44,7 +44,7 @@ async fn test_pochven_wormhole_scan_and_jump() {
 
 #[tokio::test]
 async fn test_repairshop_quotes_and_restoration() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p = common::gm_pilot_in_space(&ctx, 2, P1, 606, 30_000_142).await;
 
     call(&ctx, &mut p.sess, "beyonce", "CmdDock", &[PyRep::Integer(JITA_4_4)])
@@ -61,7 +61,7 @@ async fn test_repairshop_quotes_and_restoration() {
 
 #[tokio::test]
 async fn test_anchor_restrictions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p = common::gm_pilot_in_space(&ctx, 3, P1, 20185, 30_000_142).await;
 
     call(&ctx, &mut p.sess, "beyonce", "CmdDock", &[PyRep::Integer(JITA_4_4)])
@@ -98,7 +98,7 @@ async fn test_anchor_restrictions() {
 
 #[tokio::test]
 async fn test_omega_weekly_free_sp() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p = common::gm_pilot_in_space(&ctx, 4, P1, 606, 30_000_142).await;
     let uid = p.sess.user_id.unwrap();
     let exp = ctx.now_unix() + 30 * 86_400;

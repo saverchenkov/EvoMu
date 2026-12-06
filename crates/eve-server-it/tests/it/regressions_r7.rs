@@ -74,7 +74,7 @@ fn encode_goal_create_with_escrow(name: &str, target: u64, escrow_isk: i64, init
 
 #[tokio::test]
 async fn test_r7_p0_01_corp_roles_never_escalate_to_quasar_gm_or_bypass_escrow_auth() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (ceo_id, member_id, other_ceo_id) = (90_000_001_i64, 90_000_002_i64, 90_000_003_i64);
@@ -165,7 +165,7 @@ async fn test_r7_p0_01_corp_roles_never_escalate_to_quasar_gm_or_bypass_escrow_a
 
 #[tokio::test]
 async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (ceo_id, pilot_id) = (90_000_001_i64, 90_000_002_i64);
@@ -379,7 +379,7 @@ async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_
 
 #[tokio::test]
 async fn test_r7_p1_01_fw_complex_despawn_no_oscillation_solar_system_vp_pct_and_defender_advantage() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let kw = HashMap::new();
     let fw_sys = 30_002_537_u32;
@@ -506,7 +506,7 @@ async fn test_r7_p1_01_fw_complex_despawn_no_oscillation_solar_system_vp_pct_and
 
 #[tokio::test]
 async fn test_r7_p1_02_entitlement_hangar_volume_capacity_enforced_on_delivery_and_redeem() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (holder_id, corp_id, container_loc_id) = (90_000_001_i64, 1_000_009_i64, 770_704_001_i64);

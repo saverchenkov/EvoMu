@@ -59,7 +59,7 @@ pub(crate) async fn rpc(p: &mut Pilot, service: &str, bound: Option<u64>, method
 
 /// Logs in, undocks from Jita and refits the active ship as `hull` with `modules` (item, type, flag).
 pub(crate) async fn pilot(hull: u32, skills: &[(u32, u8)], modules: &[(i64, u32, InventoryFlag)]) -> Pilot {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let mut sess = SessionState::new(1001);
     let kw = HashMap::new();

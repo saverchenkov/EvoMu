@@ -62,7 +62,7 @@ fn keyval(rep: &PyRep) -> HashMap<String, PyRep> {
 #[tokio::test]
 async fn test_character_medals_display_visibility() {
     eve_testkit::attest(&["feat:character.medals-display"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut sess1 = SessionState::default();
@@ -168,7 +168,7 @@ async fn test_character_medals_display_visibility() {
 #[tokio::test]
 async fn test_character_online_status_reporting() {
     eve_testkit::attest(&["feat:character.online-status"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut sess1 = SessionState::default();
@@ -221,7 +221,7 @@ async fn test_character_online_status_reporting() {
 #[tokio::test]
 async fn test_character_safe_logoff_lifecycle() {
     eve_testkit::attest(&["feat:character.safe-logoff"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let (mut sess, sys_id, ship_id) = setup_pilot_in_space(&ctx, 90_000_001).await;
@@ -286,7 +286,7 @@ async fn test_character_safe_logoff_lifecycle() {
 #[tokio::test]
 async fn test_skills_nondiminishing_injector() {
     eve_testkit::attest(&["feat:skills.nondiminishing-injector"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let mut sess = SessionState::default();

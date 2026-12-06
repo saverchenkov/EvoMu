@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 fn make_context_with_empty_quasar_descriptors() -> ServerContext {
-    let mut ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let mut ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.quasar_gateway = Arc::new(PublicGatewayRouter::new(
         Arc::new(QuasarDescriptorRegistry::empty_with_builtins()),
         Arc::clone(&ctx.db),

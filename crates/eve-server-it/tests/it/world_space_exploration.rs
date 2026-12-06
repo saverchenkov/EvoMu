@@ -54,7 +54,7 @@ async fn spawn_ship(
 
 #[tokio::test]
 async fn test_abyssal_spatial_hazard_clouds_and_bioadaptive_cache_rewards() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_101);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -206,7 +206,7 @@ async fn test_navigation_warp_landing_points_and_min_distance() {
     // parity: feat:navigation.warp-landing-points
     eve_testkit::attest(&["feat:navigation.warp-landing-points"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_102);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -320,7 +320,7 @@ async fn test_navigation_warp_landing_points_and_min_distance() {
 
 #[tokio::test]
 async fn test_pve_dungeon_system_and_agency_ui_services() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_103);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -444,7 +444,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::industry_facilities_bps::{
+use eve_server_economy::services::industry_pi::industry_facilities_bps::{
     compute_blueprint_eiv_per_run, compute_industry_job_costs,
 };
 use std::collections::HashMap;
@@ -462,7 +462,7 @@ async fn rpc(
 
 #[tokio::test]
 async fn test_industry_research_cost_tax_capital_and_lifecycle_pause() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_301);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -718,7 +718,7 @@ async fn test_industry_research_cost_tax_capital_and_lifecycle_pause() {
 
 #[tokio::test]
 async fn test_corp_member_audit_reinforce_default_and_fleet_handover_formations() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = SessionState::new(40_302);
     common::login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;
@@ -936,7 +936,7 @@ async fn rpc(
 
 #[tokio::test]
 async fn test_abyssal_automated_pylons_and_weather_effects_penalties() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_101_i64;
     let ship_id = 100_000_101_i64;
     let abyssal_sys = 32_000_001_u32;
@@ -1105,7 +1105,7 @@ async fn test_abyssal_automated_pylons_and_weather_effects_penalties() {
 
 #[tokio::test]
 async fn test_fw_boosters_consumption_and_militia_lp_catalog() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_402);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -1181,7 +1181,7 @@ async fn test_fw_boosters_consumption_and_militia_lp_catalog() {
 
 #[tokio::test]
 async fn test_pve_events_sites_and_world_event_tales() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(40_403);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -1287,7 +1287,7 @@ async fn test_pve_events_sites_and_world_event_tales() {
 
 #[tokio::test]
 async fn test_equinox_sov_hub_power_reagents_fuel_upgrades_and_workforce() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (jita, perimeter) = (30_000_142_u32, 30_000_144_u32);
     let (hub_a, hub_b) = (1_020_000_001_i64, 1_020_000_002_i64);

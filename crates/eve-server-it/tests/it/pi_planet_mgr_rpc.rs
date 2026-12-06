@@ -11,7 +11,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TrainedSkillRecord, T
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::*;
+use eve_server_economy::services::industry_pi::*;
 use std::collections::HashMap;
 
 const JITA_SOLAR_SYSTEM_ID: u32 = 30_000_142;
@@ -98,7 +98,7 @@ fn get_i64(rep: &PyRep, key: &str) -> Option<i64> {
 #[tokio::test]
 async fn test_pi_planet_mgr_rpc() {
     // parity: rpc:planetMgr.GetPin, rpc:planetMgr.GetExtractorsForPlanet, rpc:planetMgr.GetCommandPinsForPlanet, rpc:planetMgr.RevertChanges
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -258,7 +258,7 @@ async fn test_pi_planet_mgr_rpc() {
 
 #[tokio::test]
 async fn test_parity_gap_remediations() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -464,7 +464,7 @@ use eve_db::{IskCents, TrainedSkillRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::*;
+use eve_server_economy::services::industry_pi::*;
 use std::collections::HashMap;
 
 const JITA_SOLAR_SYSTEM_ID: u32 = 30_000_142;
@@ -544,7 +544,7 @@ fn get_kv_i64(rep: &PyRep, key: &str) -> Option<i64> {
 #[tokio::test]
 async fn test_pi_planet_mgr_open_rpcs_bound_and_unbound() {
     // parity: rpc:planetMgr.CancelInstallProgram, rpc:planetMgr.DeleteLaunch, rpc:planetMgr.GetMyLaunchesDetails, rpc:planetMgr.GetProgramResultInfo, rpc:planetMgr.GetResourceData, rpc:planetMgr.UserAbandonPlanet
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let session_id = 701;
     let mut sess = setup_pilot(&ctx, session_id, char_id).await;
@@ -846,7 +846,7 @@ async fn test_pi_planet_mgr_open_rpcs_bound_and_unbound() {
 /// 3. advance_colony_simulation clamps/rejects deposition when destination storage is at capacity.
 #[tokio::test]
 async fn test_p1_simulation_unlinked_route_and_capacity_overflow() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let session_id = 702;
     let mut sess = setup_pilot(&ctx, session_id, char_id).await;
@@ -1024,7 +1024,7 @@ async fn test_p1_simulation_unlinked_route_and_capacity_overflow() {
 /// 2. UserLaunchCommodities does not double-deduct from col.extracted_commodities.
 #[tokio::test]
 async fn test_p1_launch_non_storage_pin_and_no_double_deduction() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let session_id = 703;
     let mut sess = setup_pilot(&ctx, session_id, char_id).await;
@@ -1142,7 +1142,7 @@ use eve_db::{IskCents, TrainedSkillRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::*;
+use eve_server_economy::services::industry_pi::*;
 use std::collections::HashMap;
 
 const JITA_SOLAR_SYSTEM_ID: u32 = 30_000_142;
@@ -1201,7 +1201,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_pi_multi_colony_bound_moniker_isolation() {
     // parity: rpc:planetMgr.UserAbandonPlanet, rpc:planetMgr.CancelInstallProgram, rpc:planetMgr.GetProgramResultInfo, rpc:planetMgr.GetResourceData
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let session_id = 705;
     let mut sess = setup_pilot(&ctx, session_id, char_id).await;
@@ -1552,7 +1552,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_bpc_import_rejected_preserves_bpc_runs_pins_and_wallet() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let (mut sess, ship_id, lp_pin_id, storage_pin_id) =
@@ -1698,7 +1698,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_non_pi_ship_module_and_mutated_item_rejected_before_wallet_mutation() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let (mut sess, ship_id, _lp_pin_id, _storage_pin_id) =
@@ -1821,7 +1821,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_valid_p0_through_p4_round_trip_import_launch_atomic_taxes() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let (mut sess, ship_id, lp_pin_id, storage_pin_id) =
@@ -2118,7 +2118,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_import_export_with_planet_rejects_bpc_non_pi_and_corrupted_state() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let orbital_id = 10_000_777_001_i64;
@@ -2308,7 +2308,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_import_export_with_planet_locks_asset_safety_and_atomic_rollback() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let orbital_id = 10_000_777_002_i64;
@@ -2491,7 +2491,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
 
     #[tokio::test]
     async fn test_1177_import_export_with_planet_valid_p0_p4_and_clean_export_merge() {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let char_id = 90_000_001_i64;
         let orbital_id = 10_000_777_003_i64;

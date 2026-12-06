@@ -158,7 +158,7 @@ async fn create_corp_and_join_p2(ctx: &ServerContext, s1: &mut SessionState, s2:
 
 #[tokio::test]
 async fn test_corp_market_divisions_no_isk_mint_or_div1_corruption() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut s1, mut s2) = login_two_docked(&ctx).await;
     let corp_id = create_corp_and_join_p2(&ctx, &mut s1, &mut s2, "Market Div Corp", "MDIV").await;
@@ -229,7 +229,7 @@ async fn test_corp_market_divisions_no_isk_mint_or_div1_corruption() {
 
 #[tokio::test]
 async fn test_break_plastic_wrap_requires_colocation_and_fails_courier_collateral() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut s1, mut s2) = login_two_docked(&ctx).await;
 
@@ -293,7 +293,7 @@ async fn test_break_plastic_wrap_requires_colocation_and_fails_courier_collatera
 
 #[tokio::test]
 async fn test_corp_role_bits_container_wallet_and_governance() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut s1, mut s2) = login_two_docked(&ctx).await;
     let corp_id = create_corp_and_join_p2(&ctx, &mut s1, &mut s2, "Role Precision Corp", "RPCP").await;
@@ -339,7 +339,7 @@ async fn test_corp_role_bits_container_wallet_and_governance() {
 
 #[tokio::test]
 async fn test_corp_leave_add_corp_and_direct_fw_require_docked_stasis_and_keep_shares() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut s1, mut s2) = login_two_docked(&ctx).await;
     let corp_id = create_corp_and_join_p2(&ctx, &mut s1, &mut s2, "Share Stasis Corp", "SHST").await;
@@ -372,7 +372,7 @@ async fn test_corp_leave_add_corp_and_direct_fw_require_docked_stasis_and_keep_s
 
 #[tokio::test]
 async fn test_war_auth_ally_dispatch_hq_validation_and_duplicate_drain() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut s1, mut s2) = login_two_docked(&ctx).await;
 

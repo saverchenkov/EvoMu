@@ -34,7 +34,7 @@ async fn gm_soak_logi_ring_heals_cycles_specialfx_and_dbuffs() {
         "rpc:slash.SlashCmd",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let mut pilot = gm_pilot_in_space(&ctx, 51_001, 90_108_801, 587, JITA_SYS).await;
@@ -338,7 +338,7 @@ async fn gm_deadwarp_round_trip_and_stop() {
         "rpc:slash.SlashCmd",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let mut pilot = gm_pilot_in_space(&ctx, 51_002, 90_108_802, 587, JITA_SYS).await;
@@ -458,7 +458,7 @@ async fn gm_sysjunkclear_backintime_spawnwreck_session_and_role_gating() {
         "rpc:slash.SlashCmd",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let mut pilot = gm_pilot_in_space(&ctx, 51_003, 90_108_803, 587, JITA_SYS).await;
@@ -826,7 +826,7 @@ async fn gm_sysjunkclear_backintime_spawnwreck_session_and_role_gating() {
 
 #[tokio::test]
 async fn gm_sysjunkclear_preserves_live_pve_dungeon_exploration_and_homefront_containers() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let mut pilot = gm_pilot_in_space(&ctx, 51_004, 90_108_804, 587, JITA_SYS).await;

@@ -80,7 +80,7 @@ fn seed_test_character(
 async fn test_ch1_skill_training_engine_and_caps() {
     // parity: feat:skills.queue-training-engine, feat:skills.queue-pause, feat:skills.skill-levels-sp, feat:skills.alpha-skill-caps, feat:skills.alpha-training-speed, rpc:charUnboundMgr.GetCharacterInfo, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:skills.queue-training-engine", "feat:skills.queue-pause", "feat:skills.skill-levels-sp", "feat:skills.alpha-skill-caps", "feat:skills.alpha-training-speed"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(931);
@@ -571,7 +571,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
 async fn test_ch2_skill_handling_and_prerequisites() {
     // parity: feat:skills.queue-get, feat:skills.queue-save, feat:skills.skill-history, feat:skills.inject-skillbook, feat:skills.prereq-check, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:skills.queue-get", "feat:skills.queue-save", "feat:skills.skill-history", "feat:skills.inject-skillbook", "feat:skills.prereq-check"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(932);
@@ -1042,7 +1042,7 @@ async fn test_r66_p1_3_nine_maps_durability_restart_and_rollback() {
 async fn test_ch1_ch2_effective_attributes_catchup_and_2arg_free_sp() {
     // parity: feat:skills.skill-catch-up, feat:attributes.attributes-base, feat:skills.free-sp, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:skills.skill-catch-up", "feat:attributes.attributes-base", "feat:skills.free-sp"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(940);
@@ -1263,7 +1263,7 @@ async fn test_skills_alpha_cap_direct_purchase_omega_sp_and_history() {
     let db_path = std::env::temp_dir().join(format!("evomu_skills_cclones_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| {
         *snap = demo;
@@ -1379,7 +1379,7 @@ async fn test_skills_alpha_cap_direct_purchase_omega_sp_and_history() {
 
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess2 = SessionState::new(9302);
     common::login_pilot(&ctx2, &mut sess2, "demo", "demo-secret").await;
     ctx2.dispatch_rpc(&mut sess2, "charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(char_id)], &kw, None).await.unwrap();

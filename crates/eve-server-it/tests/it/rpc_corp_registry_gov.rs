@@ -134,7 +134,7 @@ async fn test_corp_shares_dividends_and_ceo_transition() {
         "rpc:corpRegistry.GetNumberOfPotentialCEOs",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         let mut ch3 = snap.characters.get(&PILOT_2).cloned().expect("PILOT_2");
         ch3.character_id = PILOT_3;
@@ -416,7 +416,7 @@ async fn test_corp_titles_and_bulletins() {
     // parity: rpc:corpRegistry.GetBulletins
     // parity: rpc:corpRegistry.DeleteBulletin
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 61_002, "demo", "demo-secret", PILOT_1).await;
 
     let created = rpc(
@@ -653,7 +653,7 @@ async fn test_corp_contacts_and_labels() {
     // parity: rpc:corpRegistry.AssignLabels
     // parity: rpc:corpRegistry.RemoveLabels
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 61_003, "demo", "demo-secret", PILOT_1).await;
 
     let created = rpc(&ctx, &mut sess, "corpRegistry", "AddCorporation", &[PyRep::String("Diplomatic League".into()), PyRep::String("DLEAG".into()), PyRep::Real(0.05)]).await.expect("AddCorporation");

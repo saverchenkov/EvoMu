@@ -7,8 +7,8 @@ use std::sync::Arc;
 fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert_eq!(COMPILED_RPC_MODULES.len(), 97);
-    assert_eq!(registry.all_entries().len(), 1291);
+    assert_eq!(COMPILED_RPC_MODULES.len(), 78);
+    assert_eq!(registry.all_entries().len(), 1062);
 
     let unique_pairs: BTreeSet<(&str, &str)> = registry
         .all_entries()
@@ -17,9 +17,8 @@ fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
         .collect();
     assert_eq!(unique_pairs.len(), registry.all_entries().len());
 
-    // Core non-social Track 2G RPCs must be registered in eve-server (`eve-server-social` covers social Track 2G entries).
+    // Core RPCs must stay in eve-server (`eve-server-economy` & `eve-server-social` own their domains).
     for (svc, method) in [
-        ("account", "GiveCashFromCorpAccount"),
         ("agentMgr", "GetMessagesForEpicArcMissions"),
         ("authentication", "Ping"),
         ("beyonce", "ActivateAccelerationGate"),
@@ -651,7 +650,6 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
         ("keeper", "Bind"),
         ("scanMgr", "ConeScan"),
         ("scanMgr", "RequestScans"),
-        ("account", "GiveCashFromCorpAccount"),
     ] {
         let res = ctx.dispatch_rpc(&mut sess, svc, None, method, &[], &kw, None).await;
         if let Err(err) = res {

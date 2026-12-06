@@ -135,6 +135,7 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
             Arc::new(SdeRegistry::default()),
             Arc::new(WorldRepository::with_demo_seed()),
         )
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
     let mut combined_modules = COMPILED_RPC_MODULES.to_vec();

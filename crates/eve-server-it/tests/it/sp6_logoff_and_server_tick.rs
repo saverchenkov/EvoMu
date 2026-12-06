@@ -58,7 +58,7 @@ pub(crate) fn persist_and_reopen_sqlite(ctx: &ServerContext, tag: &str) -> Serve
     let _ = std::fs::remove_file(&sqlite_path);
     let _ = std::fs::remove_file(&sqlite_wal);
     let _ = std::fs::remove_file(&sqlite_shm);
-    ServerContext::with_repository(reopened).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_repository(reopened).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 pub(crate) async fn setup_pilot_in_space(
@@ -103,7 +103,7 @@ async fn test_sp6_safe_logoff_refusals_aborts_and_30s_completion() {
     // parity: plan:SP-6
     eve_testkit::attest(&["plan:SP-6"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let empty = HashMap::new();
 
@@ -336,7 +336,7 @@ async fn test_sp6_ungraceful_disconnect_emergency_warp_timers_pvp_renewal_and_re
     eve_testkit::attest(&["plan:SP-6", "feat:crimewatch.pvp-logoff-timer-renewal"]);
 
     let (ctx2, sys_id, ship_id, expected_shield, expected_armor, final_pos) = {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let empty = HashMap::new();
 
@@ -508,7 +508,7 @@ async fn test_sp7_self_destruct_server_timer_detonates_without_second_client_cal
     // parity: feat:lifecycle.self-destruct-server-timer
     eve_testkit::attest(&["feat:lifecycle.self-destruct-server-timer"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let empty = HashMap::new();
 
@@ -661,7 +661,7 @@ async fn test_sp6_bonused_venture_hp_and_mid_warp_restart_recovery_across_sqlite
     let empty = HashMap::new();
 
     let (ctx2, sys_id, ship_id, warp_dest) = {
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
 
         ctx.db.with_mut_snapshot(|snap| {
@@ -876,7 +876,7 @@ async fn test_sp6_emergency_warp_cruising_redirect_on_warp_finished_and_cold_sol
 
     // Part 1: Outbound emergency warp in WarpPhase::Cruising redirects cleanly to return warp,
     // puts return warp in SetState (#1458), lands with CCP subwarp coast, and emits OnWarpFinished (#1454).
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let (mut sess, sys_id, ship_id) = setup_pilot_in_space(&ctx, char_id).await;
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
@@ -1082,7 +1082,7 @@ async fn test_sp6_emergency_warp_cruising_redirect_on_warp_finished_and_cold_sol
 
 #[tokio::test]
 async fn test_sp6_system_actor_stop_and_restart_mid_warp_preserves_single_record_and_emits_warp_finished_once() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let empty = HashMap::new();
@@ -1290,7 +1290,7 @@ async fn test_sp7_abyssal_disconnect_20m_collapse_destroys_ship_and_pod() {
     // parity: feat:lifecycle.abyssal-disconnect
     eve_testkit::attest(&["feat:lifecycle.abyssal-disconnect"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let empty = HashMap::new();
 
@@ -1444,7 +1444,7 @@ async fn test_sp7_abyssal_disconnect_20m_collapse_destroys_ship_and_pod() {
 
 #[tokio::test]
 async fn test_r2_track3_lifecycle_filaments_salvage_and_drones() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let empty = HashMap::new();
     let (mut sess, sys_id, ship_id) = setup_pilot_in_space(&ctx, 90_000_001).await;
     let sys_handle = ctx.systems.get_or_spawn(sys_id);

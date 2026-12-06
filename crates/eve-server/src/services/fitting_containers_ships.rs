@@ -6,15 +6,17 @@
 use super::*;
 // structureAssetSafety is implemented once, in `station_structure::structure_upwell_ops`.
 
+pub use super::fitting_containers_ships_ops::{
+    container_password_snap, is_container_unlocked_snap, set_alsc_item_locked_snap,
+    set_container_password_snap,
+};
 pub(crate) use super::fitting_containers_ships_ops::{
     append_alsc_log_snap, apply_add_move_kv_side_effects_in_snap, clear_container_unlocks_snap,
-    container_alsc_logs_snap, container_config_snap, container_password_snap,
-    custom_item_flag_snap, edge_distance_in_space_snap, foreign_ship_deny_err,
-    is_container_unlocked_snap, list_with_optional_ship_unlock, set_alsc_item_locked_snap,
-    set_container_config_snap, set_container_password_snap, set_container_unlocked_snap,
-    set_custom_item_flag_snap, set_ship_access_config_snap, ship_access_config_snap,
-    ship_password_snap, verify_ship_proximity_in_snap,
-    AlscLogEntry, ContainerConfig, ShipAccessConfig,
+    container_alsc_logs_snap, container_config_snap, custom_item_flag_snap,
+    edge_distance_in_space_snap, foreign_ship_deny_err, list_with_optional_ship_unlock,
+    set_container_config_snap, set_container_unlocked_snap, set_custom_item_flag_snap,
+    set_ship_access_config_snap, ship_access_config_snap, ship_password_snap,
+    verify_ship_proximity_in_snap, AlscLogEntry, ContainerConfig, ShipAccessConfig,
 };
 #[cfg(test)]
 pub(crate) use super::fitting_containers_ships_ops::MAX_ALSC_LOGS_PER_CONTAINER;

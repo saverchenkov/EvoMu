@@ -27,7 +27,7 @@ async fn call(
 
 #[tokio::test]
 async fn r8b_519_524_biomass_docked_corp_job_asset_safety_and_esi_private_market_filter() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let victim_id = 90_519_001_i64;

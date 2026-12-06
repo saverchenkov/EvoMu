@@ -275,7 +275,7 @@ pub fn bill_note_id(bill_id: i64) -> i64 {
     -(7_100_000_000_000_i64.saturating_add(bill_id.abs()))
 }
 
-pub(crate) fn autopay_note_id(corp_id: i64) -> i64 {
+pub fn autopay_note_id(corp_id: i64) -> i64 {
     -(7_200_000_000_000_i64.saturating_add(corp_id.abs()))
 }
 
@@ -406,7 +406,7 @@ pub fn notify_contract(ctx: &ServerContext, char_id: i64, event: &str, cid: i64)
     }
 }
 
-pub(crate) fn push_contract_party_chars(
+pub fn push_contract_party_chars(
     snap: &WorldStateSnapshot,
     entity_id: i64,
     out: &mut Vec<i64>,
@@ -688,7 +688,7 @@ pub fn resolve_station_solar_system(
 }
 
 /// Resolves `(solar_system_id, constellation_id)` for a station or structure ID.
-pub(crate) fn resolve_station_solar_and_constellation(
+pub fn resolve_station_solar_and_constellation(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     station_id: i64,
@@ -716,7 +716,7 @@ pub(crate) fn resolve_station_solar_and_constellation(
 
 /// Builds the V24.01 `OnOwnOrdersChanged(orders, reason, isCorp)` notification arguments
 /// where `orders` is a `PyRep::List` of order `KeyVal`s (`marketsvc.pyj:708-827`, `marketbase.pyj:10804`).
-pub(crate) fn build_own_order_changed_payload(
+pub fn build_own_order_changed_payload(
     ctx: &ServerContext,
     order_id: i64,
     reason: &str,
@@ -832,7 +832,7 @@ pub fn notify_own_order_changed(
     }
 }
 
-pub(crate) fn emit_expired_order_notifications(
+pub fn emit_expired_order_notifications(
     ctx: &ServerContext,
     expired: &[(i64, i64, bool, TypeId, i64)],
 ) {

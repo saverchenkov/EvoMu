@@ -62,7 +62,7 @@ async fn test_station_services_and_corp_station_mgr_parity() {
         "rpc:stationSvc.GetStationsForOwner",
         "rpc:stationSvc.GetSystemsForAlliance",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 201, "demo", "demo-secret", PILOT1).await;
@@ -778,7 +778,7 @@ fn seed_test_item(
 #[tokio::test]
 async fn test_home_station_and_jump_clones_parity() {
     // parity: rpc:home_station.get_home_station, rpc:home_station.get_home_station_candidates, rpc:home_station.get_next_remote_change_time, rpc:home_station.reset_remote_change_time, rpc:home_station.self_destruct_clone, rpc:jumpCloneSvc.CancelShipCloneInstallation, rpc:jumpCloneSvc.GetNumClonesInPilotsStructure, rpc:jumpCloneSvc.SetJumpCloneName, rpc:jumpCloneSvc.ValidateInstallJumpClone
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 301, "demo", "demo-secret", PILOT1).await;

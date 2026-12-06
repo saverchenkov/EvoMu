@@ -74,7 +74,7 @@ fn spawn_test_ship_ball(ball_id: i64) -> Ball {
 
 #[tokio::test]
 async fn test_time_dilation_scales_physics_and_module_cycles_and_emits_clock_rebase() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_jita = setup_pilot(&ctx, 19_001, "demo", "demo-secret", P1).await;
@@ -204,7 +204,7 @@ async fn test_time_dilation_scales_physics_and_module_cycles_and_emits_clock_reb
 
 #[tokio::test]
 async fn test_worker_node_load_balancing_and_reinforced_fleet_fight_isolation() {
-            let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+            let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_perim = setup_pilot(&ctx, 19_011, "demo", "demo-secret", P1).await;
@@ -284,7 +284,7 @@ async fn test_worker_node_load_balancing_and_reinforced_fleet_fight_isolation() 
 
 #[tokio::test]
 async fn test_downtime_countdown_warnings_session_disconnect_login_rejection_and_restart() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Align virtual clock to 09:50 UTC (70m before 11:00 UTC downtime = 39,600s of day)
@@ -394,7 +394,7 @@ async fn test_downtime_countdown_warnings_session_disconnect_login_rejection_and
 
 #[tokio::test]
 async fn test_daily_maintenance_jobs_mutate_belts_ice_market_history_sci_sov_missions_ess_and_orders() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Align clock to 11:02 UTC inside the 11:00 UTC maintenance window
@@ -673,7 +673,7 @@ async fn test_daily_maintenance_jobs_mutate_belts_ice_market_history_sci_sov_mis
 async fn test_mid_cycle_tidi_transition_dilates_remaining_duration_and_aligns_wire_timestamps() {
     use eve_db::clock::{SimFileTime, FILETIME_TICKS_PER_MS};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_jita = setup_pilot(&ctx, 19_201, "demo", "demo-secret", P1).await;

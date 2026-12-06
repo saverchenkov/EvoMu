@@ -130,7 +130,7 @@ fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep
 #[tokio::test]
 async fn test_planet_mgr_launches_commodities_and_lifecycle() {
     // parity: rpc:planetMgr.CancelInstallProgram, rpc:planetMgr.DeleteLaunch, rpc:planetMgr.Flush, rpc:planetMgr.GetMyLaunchesDetails, rpc:planetMgr.RevertChanges, rpc:planetMgr.StartTicking, rpc:planetMgr.UserLaunchCommodities, rpc:planetMgr.UserTransferCommodities, rpc:planetMgr.celestialIndex, rpc:planetMgr.colonies
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1103, "demo", "demo-secret", char_id).await;
@@ -206,7 +206,7 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
 
     // Verify extracted commodity deposited in colony pin storage (not duplicated into station hangar)
     let item_found = ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         net.pins
             .iter()
             .any(|p| p.pin_id == delivered_id && p.contents.get(&produced_p0_tid).copied().unwrap_or(0) > 0)
@@ -284,7 +284,7 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
     assert_eq!(pin_xfer_tuple[1].as_i64(), Some(expected_ft));
 
     ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         let lp = net.pins.iter().find(|p| p.pin_id == launch_pin_id).expect("lp");
         let cp = net.pins.iter().find(|p| p.pin_id == cc_pin_id).expect("cp");
         assert_eq!(lp.contents.get(&produced_p0_tid).copied(), Some(5));
@@ -295,11 +295,11 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.station_id = None;
         }
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == cc_pin_id) {
             *pin.contents.entry(WATER_P1_TYPE_ID).or_insert(0) += 500;
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
     });
 
     // 3. UserLaunchCommodities: V24 orbital launch (commandPinID, commoditiesToLaunch dict) -> scalar Blue lastLaunchTime
@@ -349,7 +349,7 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
     assert_eq!(cancel_rep.as_bool(), Some(true));
 
     let prog_cleared = ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         net.pins.iter().find(|p| p.pin_id == ext_pin_id).map(|p| p.extractor_resource_type_id.is_none()).unwrap_or(false)
     });
     assert!(prog_cleared);
@@ -400,7 +400,7 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
 async fn test_planet_mgr_gm_tools_and_properties() {
     // parity: rpc:planetMgr.GMAddCommodity, rpc:planetMgr.GMConvertCommandCenter, rpc:planetMgr.GMForceInstallProgram, rpc:planetMgr.GMGetLocalDistributionReport, rpc:planetMgr.GMGetSynchedServerState, rpc:planetMgr.GMRunDepletionSim, rpc:planetMgr.GMVerifySimulation, rpc:planetMgr.append, rpc:planetMgr.remoteHandler
     // parity: feat:admin.gm-pi-tools
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1104, "demo", "demo-secret", char_id).await;
@@ -504,7 +504,7 @@ async fn test_planet_mgr_gm_tools_and_properties() {
     assert_eq!(gm_force.as_bool(), Some(true));
 
     let prog_installed = ctx.db.with_snapshot(|snap| {
-        let net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 4);
+        let net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 4);
         net.pins.iter().find(|p| p.pin_id == gm_ext_pin_id).map(|p| p.extractor_resource_type_id == Some(WATER_P1_TYPE_ID as u32)).unwrap_or(false)
     });
     assert!(prog_installed);
@@ -559,7 +559,7 @@ async fn test_planet_mgr_gm_tools_and_properties() {
     assert_eq!(curve.len(), 48);
 
     let has_depletion = ctx.db.with_snapshot(|snap| {
-        let dep = eve_server::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
+        let dep = eve_server_economy::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
         !dep.gm_depletion_curve.is_empty() || dep.gm_depletion_rate > 0.0 || !dep.local_depletion.is_empty()
     });
     assert!(has_depletion, "GMRunDepletionSim must persist planet depletion state in snapshot");

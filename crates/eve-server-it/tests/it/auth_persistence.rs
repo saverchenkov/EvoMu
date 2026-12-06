@@ -39,7 +39,7 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
     assert_eq!(real_sde.resources.len(), 215);
     assert!(real_sde.solar_systems.contains_key(&30_000_142));
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -979,7 +979,7 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
     );
 
     // R34-P0-1: Verify forged JWT (e.g. signed with another deployment's key or tampered payload) is strictly rejected
-    let other_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let other_ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&other_ctx);
     let other_code = other_ctx
         .db
@@ -1079,7 +1079,7 @@ character_name = "ISD Config"
     );
     let parsed_cfg = ServerConfig::from_toml_str(&custom_toml).expect("parse custom evomu.toml");
     let persisted_sso_token = {
-        let cfg_ctx = ServerContext::from_config(&parsed_cfg).expect("ServerContext::from_config").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let cfg_ctx = ServerContext::from_config(&parsed_cfg).expect("ServerContext::from_config").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&cfg_ctx);
         let acc = cfg_ctx
             .db
@@ -1145,7 +1145,7 @@ character_name = "ISD Config"
         reopen_cfg.player_accounts.clear();
         reopen_cfg.admin_accounts.clear();
         let reopened_ctx =
-            ServerContext::from_config(&reopen_cfg).expect("Reopen ServerContext::from_config").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+            ServerContext::from_config(&reopen_cfg).expect("Reopen ServerContext::from_config").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         assert!(reopened_ctx
             .db
             .authenticate("capsuleer_toml", "toml-pass-123")
@@ -1173,7 +1173,7 @@ async fn test_auth_runtime_state_restart_persistence_it() {
     ));
     let _ = std::fs::remove_file(&copy_sqlite);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now_unix = ctx.now_unix();
     let uid_active = ctx.db.provision_player_account("it_auth_active", "pass-1");
@@ -1262,7 +1262,7 @@ async fn test_auth_runtime_state_restart_persistence_it() {
         eve_db::WorldRepository::open_sqlite(&copy_sqlite)
             .expect("WorldRepository::open_sqlite"),
     );
-    let reloaded_ctx = ServerContext::with_sde_and_repository(ctx.sde.clone(), reloaded_db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let reloaded_ctx = ServerContext::with_sde_and_repository(ctx.sde.clone(), reloaded_db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     reloaded_ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
         now_unix + 20,
     )));

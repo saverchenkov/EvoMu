@@ -69,14 +69,18 @@ fn read_server_or_social_src(rel: &str) -> String {
     if primary.exists() {
         return fs::read_to_string(&primary).expect(rel);
     }
-    let social = server_root
+    let crates_dir = server_root
         .parent()
         .and_then(Path::parent)
-        .expect("crates dir")
-        .join("eve-server-social")
-        .join("src")
-        .join(rel);
-    fs::read_to_string(&social).unwrap_or_else(|e| panic!("read {rel} from server or social: {e}"))
+        .expect("crates dir");
+    for krate in ["eve-server-economy", "eve-server-social"] {
+        let cand = crates_dir.join(krate).join("src").join(rel);
+        if cand.exists() {
+            return fs::read_to_string(&cand)
+                .unwrap_or_else(|e| panic!("read {rel} from {krate}: {e}"));
+        }
+    }
+    panic!("read {rel}: missing from eve-server, eve-server-economy, and eve-server-social")
 }
 
 #[test]
@@ -992,7 +996,7 @@ fn track2_items_domain_parity_source_guard() {
         "services/lp_store.rs",
         "services/notify_emitters_skills_trade_godma.rs",
     ] {
-        let raw = fs::read_to_string(src_root.join(rel)).expect(rel);
+        let raw = read_server_or_social_src(rel);
         let prod = production_prefix(&raw);
         assert!(
             prod.contains("grant_item_in_snap("),
@@ -1210,8 +1214,7 @@ fn track2_combat_domain_parity_source_guard() {
     assert!(!combat_ops_prod.contains("get_or_spawn"));
     assert!(!combat_ops_prod.contains("items.insert("));
 
-    let repair_raw =
-        fs::read_to_string(src_root.join("services/repair_service.rs")).expect("repair_service");
+    let repair_raw = read_server_or_social_src("services/repair_service.rs");
     let repair_prod = production_prefix(&repair_raw);
     assert!(repair_prod.contains("clear_ship_and_fitted_damage_in_snap("));
     assert!(repair_prod.contains("clear_fitted_module_damage_in_cache("));
@@ -1875,7 +1878,6 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
             "pve",
             "structures",
             "space",
-            "economy",
         ]
     );
 

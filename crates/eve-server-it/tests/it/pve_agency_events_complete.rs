@@ -211,7 +211,7 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
     // parity: feat:pve.dungeon-instance-cache, rpc:dungeonInstanceCacheMgr.GetOreAnomalyInstances
     eve_testkit::attest(&["feat:pve.dungeon-instance-cache"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert!(
         ctx.sde.dungeons.len() > 1000 && !ctx.sde.dungeon_asteroids.is_empty(),
         "real SDE (EVOMU_SDE_PATH) must be loaded"
@@ -442,7 +442,7 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
 // parity: rpc:keeper.GotoRoom
 // parity: rpc:keeper.PlayDungeon
 async fn test_agency_warp_and_keeper_room_navigation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let ship_id = 760_000_101i64;
     let mut sess = in_space(&ctx, 9608, HEK, ship_id).await;

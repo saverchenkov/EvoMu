@@ -6,7 +6,7 @@ use eve_server::router::ServerContext;
 
 #[tokio::test]
 async fn test_npc_navy_zarzakh_sleepers_haulers_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. feat:npc.pochven-hypnosian-sleepers
     let sig = eve_db::CosmicSignatureRecord {

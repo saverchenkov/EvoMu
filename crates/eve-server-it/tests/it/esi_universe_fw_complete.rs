@@ -87,7 +87,7 @@ async fn test_esi_meta_changelog_and_universe_races_factions_graphics() {
         "feat:esi.universe.factions-graphics",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
 
@@ -305,7 +305,7 @@ async fn test_esi_faction_warfare_routes_reflect_live_state() {
         "feat:esi.faction-warfare.wars",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();
@@ -764,7 +764,7 @@ async fn test_esi_universe_celestials_stations_structures_and_jumps_kills() {
         "feat:esi.universe.system-jumps-kills",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();
@@ -1176,7 +1176,7 @@ fn spawn_ship(
 
 #[tokio::test]
 async fn test_crimewatch_kill_rights_gain_and_sell() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 
@@ -1542,7 +1542,7 @@ async fn test_crimewatch_kill_rights_gain_and_sell() {
 
 #[tokio::test]
 async fn test_crimewatch_sec_status_loss_caps_tags_and_transactions() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 

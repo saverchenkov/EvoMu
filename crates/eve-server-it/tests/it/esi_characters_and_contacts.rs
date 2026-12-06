@@ -247,7 +247,7 @@ async fn test_parity_remediation_alliance_contacts_and_labels() {
                 snap.characters.insert(cid, ch);
             }
         });
-        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx1);
 
         let mut exec_sess = make_session(
@@ -321,7 +321,7 @@ async fn test_parity_remediation_alliance_contacts_and_labels() {
 
     // Reload from SQLite disk file into fresh ServerContext
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
 
@@ -542,7 +542,7 @@ async fn test_contact_notifications_block_suppression_and_50_cap() {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
         let seed_snap = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         repo.with_mut_snapshot(|snap| *snap = seed_snap);
-        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
         let router = EsiRouter::new(Arc::clone(&ctx));
         let spec = OpenApiSpec::pinned();
@@ -654,7 +654,7 @@ async fn test_contact_notifications_block_suppression_and_50_cap() {
 
     // 4. Verify SQLite restart durability of the capped 50 notifications
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
     let spec2 = OpenApiSpec::pinned();

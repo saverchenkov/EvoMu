@@ -143,7 +143,7 @@ fn make_u32_ident_req(id: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_quasar_achievements_admin_notices_and_queries() {
-    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 51_001, 91_000_001, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("open QuasarDescriptorRegistry");
@@ -286,7 +286,7 @@ async fn test_quasar_achievements_admin_notices_and_queries() {
 
 #[tokio::test]
 async fn test_quasar_career_goals_requests_admin_and_notices() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 51_002, 91_000_002, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("open QuasarDescriptorRegistry");
@@ -381,7 +381,7 @@ async fn test_quasar_career_goals_requests_admin_and_notices() {
 #[tokio::test]
 async fn test_quasar_ai_assistant_chat_requests() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 51_003, 91_000_003, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("open QuasarDescriptorRegistry");
@@ -436,7 +436,7 @@ async fn test_quasar_ai_assistant_chat_requests() {
 #[tokio::test]
 async fn test_quasar_campaign_trigger_eventmatch_definitions() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = build_sess(&ctx, 51_004, 91_000_004, 98_000_001);
     let reg = QuasarDescriptorRegistry::open_default().expect("open QuasarDescriptorRegistry");

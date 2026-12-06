@@ -205,7 +205,7 @@ async fn test_tactical_destroyer_ship_stances_and_cooldown_confessor_svipul_jack
         assert!(t3d.ship.get_attribute(attr_ids::MAX_TARGET_RANGE, sde) > hull_base_lock);
     }
     // 3. Exercise live `shipStanceMgr::SetShipStance` and `shipStanceMgr::GetShipStance` RPC dispatch on Confessor (34317)
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(4700);
@@ -266,7 +266,7 @@ async fn test_tactical_destroyer_ship_stances_and_cooldown_confessor_svipul_jack
 async fn test_dogma_attribute_sync_and_location_prime_wire_format() {
     // parity: feat:dogma.attribute-sync, feat:dogma.location-prime, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:dogma.attribute-sync", "feat:dogma.location-prime"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4701);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -1307,7 +1307,7 @@ fn test_propulsion_upgrades_overdrive_synthetic_overdrive_istab_nanofiber_stacki
 
 #[tokio::test]
 async fn test_ship_stance_cooldown_and_overload_survive_cache_invalidation_and_fit_rpcs() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let base_secs = 1_800_000_000_u64;
     ctx.set_clock(std::sync::Arc::new(
         eve_db::VirtualServerClock::with_fixed_base(base_secs),
@@ -1567,7 +1567,7 @@ async fn test_issue_1047_wire_ship_stance_indices_project_space_ball_and_emit_v2
     use eve_destiny::{Ball, MovementMode};
     use glam::DVec3;
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let base_secs = 1_800_000_000_u64;
     ctx.set_clock(std::sync::Arc::new(
         eve_db::VirtualServerClock::with_fixed_base(base_secs),

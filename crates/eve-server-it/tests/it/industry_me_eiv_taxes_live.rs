@@ -19,7 +19,7 @@ use eve_server::formulas::{
     compute_manufacturing_material_qty, compute_manufacturing_time_seconds,
 };
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::{
+use eve_server_economy::services::industry_pi::{
     clear_sde_adjusted_prices, compute_blueprint_eiv_per_run, compute_industry_job_costs,
     set_sde_adjusted_price, validate_capital_construction_restrictions,
 };
@@ -42,7 +42,7 @@ async fn complete_job(ctx: &ServerContext, sess: &mut eve_machonet::SessionState
 #[tokio::test]
 async fn test_live_blueprint_me_te_research_and_increments() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 500_000_000_000.0)]).await;
@@ -114,7 +114,7 @@ async fn test_live_blueprint_me_te_research_and_increments() {
 #[tokio::test]
 async fn test_live_capital_construction_restrictions() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 500_000_000_000.0)]).await;
@@ -211,7 +211,7 @@ async fn test_live_eiv_adjusted_prices_and_me_invariance() {
     // parity: feat:industry.eiv-adjusted-prices
     eve_testkit::attest(&["feat:industry.eiv-adjusted-prices"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let bp = ctx.sde.blueprints.get(&RIFTER_BP).cloned().expect("Rifter BP");
     clear_sde_adjusted_prices(&ctx.sde);
 
@@ -249,7 +249,7 @@ async fn test_live_eiv_adjusted_prices_and_me_invariance() {
 #[tokio::test]
 async fn test_live_industry_job_cost_formula_and_surcharges() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 50_000_000_000.0), (PILOT_2, 5_000_000_000.0)]).await;
@@ -322,7 +322,7 @@ async fn test_live_industry_job_cost_formula_and_surcharges() {
 #[tokio::test]
 async fn test_live_facility_tax_npc_and_upwell_profile() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 80_000_000_000.0)]).await;

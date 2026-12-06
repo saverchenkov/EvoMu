@@ -45,7 +45,7 @@ fn test_combat_state(hp: f64) -> CombatState {
 
 #[tokio::test]
 async fn r7_tc_01_proving_grounds_exit_gate_requires_winner_and_rejects_draw_and_eliminated() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (pilot_a, pilot_b) = (90_000_001_i64, 90_000_002_i64);
     let (ship_a, ship_b) = (100_000_001_i64, 100_000_002_i64);
     let mut sess_a = SessionState::default();

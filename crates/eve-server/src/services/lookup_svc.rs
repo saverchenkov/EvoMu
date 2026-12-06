@@ -59,7 +59,7 @@ pub fn register_fast_checkout_mining_hooks(
     sde.set_runtime_hook(hooks);
 }
 
-pub(crate) fn try_fast_checkout_mining_hooks(
+pub fn try_fast_checkout_mining_hooks(
     sde: &eve_sde::SdeRegistry,
 ) -> Option<std::sync::Arc<FastCheckoutMiningHooks>> {
     sde.get_runtime_hook::<FastCheckoutMiningHooks>()

@@ -15,7 +15,7 @@ use eve_db::{IskCents, UpwellStructureRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
-use eve_server::services::wallet_serverops::create_bill;
+use eve_server_economy::services::wallet_serverops::create_bill;
 
 const PILOT_1: i64 = 90_000_001;
 const PILOT_2: i64 = 90_000_002;
@@ -130,7 +130,7 @@ async fn setup_two_corps(
     c2_name: &str,
     c2_tick: &str,
 ) -> (ServerContext, SessionState, SessionState, i64, i64) {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, sid_base + 1, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, sid_base + 2, "other", "other-secret", PILOT_2).await;
 

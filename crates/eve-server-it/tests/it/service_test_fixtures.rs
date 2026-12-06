@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[allow(dead_code)]
 pub fn test_ctx() -> ServerContext {
-    ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 #[allow(dead_code)]
@@ -56,7 +56,7 @@ impl PyRepTestExt for PyRep {
 #[allow(dead_code)]
 pub fn test_ctx_and_clock(ts: u64) -> (ServerContext, Arc<VirtualServerClock>) {
     let clock = Arc::new(VirtualServerClock::with_fixed_base(ts));
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }
@@ -306,7 +306,7 @@ pub fn make_fighter_sde() -> Arc<SdeRegistry> {
 #[allow(dead_code)]
 pub fn make_fighter_ctx_and_session() -> (ServerContext, SessionState, i64, i64, u32) {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(make_fighter_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(make_fighter_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001_i64;
     let ship_id = 200_000_001_i64;
     let sys_id = 30_000_142_u32;

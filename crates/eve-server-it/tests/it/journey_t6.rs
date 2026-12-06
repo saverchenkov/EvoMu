@@ -39,7 +39,7 @@ fn bound_id(rep: &PyRep) -> u64 {
 
 #[tokio::test]
 async fn test_journey_01_launch_login() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -110,7 +110,7 @@ async fn test_journey_01_launch_login() {
 
 #[tokio::test]
 async fn test_journey_02_create_character() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_002);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -182,7 +182,7 @@ async fn test_journey_02_create_character() {
 
 #[tokio::test]
 async fn test_journey_03_station_ui() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_003);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -218,7 +218,7 @@ async fn test_journey_03_station_ui() {
 
 #[tokio::test]
 async fn test_journey_04_fit_ship() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_004);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -305,7 +305,7 @@ async fn test_journey_04_fit_ship() {
 
 #[tokio::test]
 async fn test_journey_05_undock_navigate() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_005);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -378,7 +378,7 @@ async fn test_journey_05_undock_navigate() {
 
 #[tokio::test]
 async fn test_journey_06_local_chat() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let (mut s1, mut s2) = (SessionState::new(73_006), SessionState::new(73_007));
     login_pilot(&ctx, &mut s1, "demo", "demo-secret").await;
@@ -406,7 +406,7 @@ async fn test_journey_06_local_chat() {
 
 #[tokio::test]
 async fn test_journey_07_multiplayer_presence() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let (mut s1, mut s2) = (SessionState::new(73_008), SessionState::new(73_009));
     login_pilot(&ctx, &mut s1, "demo", "demo-secret").await;
@@ -437,7 +437,7 @@ async fn test_journey_07_multiplayer_presence() {
 
 #[tokio::test]
 async fn test_journey_08_skills_training() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_010);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -490,7 +490,7 @@ async fn test_journey_08_skills_training() {
 
 #[tokio::test]
 async fn test_journey_09_market_trade() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_011);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -536,7 +536,7 @@ async fn test_journey_09_market_trade() {
 
 #[tokio::test]
 async fn test_journey_10_contracts() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let (mut s1, mut s2) = (SessionState::new(73_012), SessionState::new(73_013));
     login_pilot(&ctx, &mut s1, "demo", "demo-secret").await;
@@ -613,7 +613,7 @@ async fn test_journey_10_contracts() {
 
 #[tokio::test]
 async fn test_journey_11_mining_loop() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_014);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -654,7 +654,7 @@ async fn test_journey_11_mining_loop() {
 
 #[tokio::test]
 async fn test_journey_12_pve_combat() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_015);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -666,7 +666,7 @@ async fn test_journey_12_pve_combat() {
 
 #[tokio::test]
 async fn test_journey_13_missions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_016);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -716,7 +716,7 @@ fn bound_id(rep: &PyRep) -> u64 {
 
 #[tokio::test]
 async fn test_journey_14_exploration() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_017);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -737,7 +737,7 @@ async fn test_journey_14_exploration() {
 
 #[tokio::test]
 async fn test_journey_15_wormholes_filaments() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_018);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -750,7 +750,7 @@ async fn test_journey_15_wormholes_filaments() {
 
 #[tokio::test]
 async fn test_journey_16_ship_loss() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_019);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -766,7 +766,7 @@ async fn test_journey_16_ship_loss() {
 
 #[tokio::test]
 async fn test_journey_17_clones() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_020);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -782,7 +782,7 @@ async fn test_journey_17_clones() {
 
 #[tokio::test]
 async fn test_journey_18_industry() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_021);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -794,7 +794,7 @@ async fn test_journey_18_industry() {
 
 #[tokio::test]
 async fn test_journey_19_planetary() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_022);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -806,7 +806,7 @@ async fn test_journey_19_planetary() {
 
 #[tokio::test]
 async fn test_journey_20_corporation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_023);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -837,7 +837,7 @@ async fn test_journey_20_corporation() {
 
 #[tokio::test]
 async fn test_journey_21_fleet() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_024);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -851,7 +851,7 @@ async fn test_journey_21_fleet() {
 
 #[tokio::test]
 async fn test_journey_22_structures() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_025);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -865,7 +865,7 @@ async fn test_journey_22_structures() {
 
 #[tokio::test]
 async fn test_journey_23_sovereignty_fw() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_026);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -879,7 +879,7 @@ async fn test_journey_23_sovereignty_fw() {
 
 #[tokio::test]
 async fn test_journey_24_daily_goals_events() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_027);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -907,7 +907,7 @@ async fn test_journey_24_daily_goals_events() {
 
 #[tokio::test]
 async fn test_journey_25_cosmetics_store() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut sess = SessionState::new(73_028);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -923,7 +923,7 @@ async fn test_journey_25_cosmetics_store() {
 
 #[tokio::test]
 async fn test_journey_26_mail_notifications() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let (mut s1, mut s2) = (SessionState::new(73_029), SessionState::new(73_030));
     login_pilot(&ctx, &mut s1, "demo", "demo-secret").await;
@@ -957,7 +957,7 @@ async fn test_journey_26_mail_notifications() {
 
 #[tokio::test]
 async fn test_journey_27_esi_external() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     let verifier = "0123456789abcdef0123456789abcdef0123456789abcdef";
     let challenge = base64url_encode_no_pad(&sha256_bytes(verifier.as_bytes()));
@@ -1010,7 +1010,7 @@ async fn test_journey_27_esi_external() {
 
 #[tokio::test]
 async fn test_journey_28_downtime_persistence() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let ctx2 = persist_and_reopen_sqlite(&ctx, "t6_downtime");
     let ch = ctx2.db.get_character(90_000_001).expect("character survives restart");
@@ -1019,7 +1019,7 @@ async fn test_journey_28_downtime_persistence() {
 
 #[tokio::test]
 async fn test_journey_29_gm_tools() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let mut player_sess = SessionState::new(73_031);
     login_pilot(&ctx, &mut player_sess, "other", "other-secret").await;

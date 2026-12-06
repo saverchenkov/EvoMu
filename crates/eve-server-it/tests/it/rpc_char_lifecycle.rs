@@ -7,7 +7,7 @@ use eve_server::router::ServerContext;
 
 #[tokio::test]
 async fn test_char_mgr_cohorts_homestation_and_corp_roles() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(1001);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -138,7 +138,7 @@ async fn test_char_mgr_cohorts_homestation_and_corp_roles() {
 #[tokio::test]
 async fn test_char_mgr_character_profile_info_and_lifecycle() {
     // parity: rpc:charMgr.GetCharacterCreationDate, rpc:charMgr.GetHomeStationRow, rpc:charMgr.GetOrganizationInfoForCharacters, rpc:charMgr.GetPrivateInfoOnCorpChange, rpc:charMgr.GetPublicInfo, rpc:charMgr.GetRecentShipKillsAndLosses, rpc:charMgr.SetActivityStatus, rpc:charMgr.GetCohortsForCharacter, rpc:charMgr.GetPaperdollState, rpc:charMgr.SetNote, rpc:charMgr.GetNote
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(1001);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -405,7 +405,7 @@ async fn test_char_mgr_character_profile_info_and_lifecycle() {
 
 #[tokio::test]
 async fn test_char_mgr_auth_and_home_station_school_fallback() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(8820);
     sess.user_id = Some(1001);

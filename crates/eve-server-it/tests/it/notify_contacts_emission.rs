@@ -42,7 +42,7 @@ async fn test_personal_contacts_and_watchlist_presence_notifications() {
         "notify:OnContactLoggedOn",
         "notify:OnContactLoggedOff",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 601, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 602, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("contactp3", "contactp3-secret");

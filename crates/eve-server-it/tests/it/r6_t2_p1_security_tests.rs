@@ -74,7 +74,7 @@ fn test_ctx() -> Arc<ServerContext> {
     Arc::new(ServerContext::with_sde_and_repository(
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
 }
 
 fn seed_corp(snap: &mut WorldStateSnapshot, corp_id: i64, ceo_id: i64, ally_id: Option<i64>) {

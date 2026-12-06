@@ -90,7 +90,7 @@ async fn test_clone_jump_preconditions_fees_and_same_location_swap() {
     // parity: feat:clones.clone-jump-preconditions-and-fees, feat:clones.same-location-clone-swap
     eve_testkit::attest(&["feat:clones.clone-jump-preconditions-and-fees", "feat:clones.same-location-clone-swap"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let pilot_id = 90_000_201_i64;
     let dep_st_id = 60_003_760_i64; // Jita IV - 4
     let remote_st_id = ctx
@@ -257,7 +257,7 @@ async fn test_clone_jump_space_restrictions_and_alpha_access() {
         "feat:clones.alpha-jump-clone-access",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let pilot_id = 90_000_202_i64;
     let (jita_st_id, cap_id) = (60_003_760_i64, 92_000_001_i64);
     let poch_station_id = 60002002_i64; // In Pochven (region 10000070)
@@ -382,7 +382,7 @@ async fn test_clone_jump_boosters_implants_structure_dock_and_ship_bay() {
         "feat:clones.clone-destroyed-structure",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (pilot1, pilot2) = (90_000_203_i64, 90_000_204_i64);
     let (jita_st_id, cap_id) = (60_003_760_i64, 93_000_001_i64);
     let (booster_item_id, accel_item_id) = (93_000_002_i64, 93_000_003_i64);

@@ -24,7 +24,7 @@ const TRIGLAVIAN_FACTION_ID: i64 = 500_026;
 #[tokio::test]
 async fn test_void_space_player_jump_and_gate_activation() {
     eve_testkit::attest(&["feat:navigation.filament-void"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -419,7 +419,7 @@ async fn test_void_space_player_jump_and_gate_activation() {
 
 #[tokio::test]
 async fn test_pochven_travel_conduits_filaments_and_gates() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -735,7 +735,7 @@ const JITA_SYS_ID: u32 = 30_000_142; // Jita (Empire K-space)
 
 #[tokio::test]
 async fn test_warp_vector_mechanics_and_celestial_bookmark_targets() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;

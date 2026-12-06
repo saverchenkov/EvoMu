@@ -54,14 +54,14 @@ fn fast_seeded_ctx(db_path: &Path) -> Arc<ServerContext> {
         std::fs::copy(tmpl, db_path).expect("copy seeded market template");
     }
     let repo = Arc::new(WorldRepository::open_sqlite(db_path).expect("open sqlite repo"));
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     ctx
 }
 
 fn fast_reload_ctx(db_path: &Path) -> Arc<ServerContext> {
     let repo = Arc::new(WorldRepository::open_sqlite(db_path).expect("reopen sqlite repo"));
-    Arc::new(ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
+    Arc::new(ServerContext::with_sde_and_repository(cached_sde(), repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
 }
 
 fn fast_forward_secs(ctx: &ServerContext, secs: u64) {

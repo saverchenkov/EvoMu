@@ -7,6 +7,7 @@ use super::*;
 #[path = "fitting_module_cycles_guards.rs"]
 pub(crate) mod guards;
 pub(crate) use guards::*;
+pub use guards::{enforce_ship_not_cloaked_sync, CloakGuardScope};
 #[path = "fitting_module_cycles_helpers.rs"]
 pub(crate) mod helpers;
 pub(crate) use helpers::*;

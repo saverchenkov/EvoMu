@@ -21,7 +21,7 @@ const JITA_44: i64 = 60_003_760;
 
 fn new_ctx() -> ServerContext {
     let sde = Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"));
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }
@@ -587,11 +587,11 @@ async fn test_rpc_industry_insurance_market_reprocessing_and_orbitals() {
             let __mw = eve_db::IskCents(0);
             if __mw.0 != 0 { __corp.set_division_balance(1, __mw); } else { __corp.ensure_wallet_divisions(); }
             __corp });
-        eve_server::services::industry_pi::save_orbital_settings(s, 40_009_082, &eve_server::services::industry_pi::OrbitalCustomsSettings { planet_id: 40_009_082, owner_corp_id: cid, ..Default::default() });
+        eve_server_economy::services::industry_pi::save_orbital_settings(s, 40_009_082, &eve_server_economy::services::industry_pi::OrbitalCustomsSettings { planet_id: 40_009_082, owner_corp_id: cid, ..Default::default() });
         s.industry_jobs.insert(43, eve_db::IndustryJobRecord {
             job_id: 43, installer_id: C1, facility_id: JITA_44, blueprint_item_id: 885_001, blueprint_type_id: 683,
             activity_id: 1, runs: 1, product_type_id: 587, status: "Active".into(), duration_seconds: 600, start_unix: 0, ..Default::default() });
-        eve_server::services::industry_pi::save_job_cost_meta(s, 43, &eve_server::services::industry_pi::IndustryJobCostMeta {
+        eve_server_economy::services::industry_pi::save_job_cost_meta(s, 43, &eve_server_economy::services::industry_pi::IndustryJobCostMeta {
             use_corp: true, owner_id: cid, ..Default::default()
         });
     });

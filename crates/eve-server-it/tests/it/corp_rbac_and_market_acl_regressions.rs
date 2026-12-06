@@ -76,7 +76,7 @@ fn setup_corp_members(ctx: &ServerContext, corp_id: i64, p2_roles: u64, station_
 
 #[tokio::test]
 async fn issue_550_corp_wallet_rbac_audit_withdraw_and_stasis() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(1);
     let mut s2 = SessionState::new(2);
@@ -169,7 +169,7 @@ async fn issue_550_corp_wallet_rbac_audit_withdraw_and_stasis() {
 
 #[tokio::test]
 async fn issue_551_corp_industry_rbac_flags_containers_and_locks() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(1);
     let mut s2 = SessionState::new(2);
@@ -344,7 +344,7 @@ async fn issue_551_corp_industry_rbac_flags_containers_and_locks() {
 
 #[tokio::test]
 async fn issue_552_container_split_alsc_and_reprocess_hangar_rbacs() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s2 = SessionState::new(2);
     login_char(&ctx, &mut s2, "other", "other-secret", P2).await;
@@ -451,7 +451,7 @@ async fn issue_552_container_split_alsc_and_reprocess_hangar_rbacs() {
 
 #[tokio::test]
 async fn issue_553_market_acl_hides_denied_upwell_orders() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(1);
     let mut s2 = SessionState::new(2);
@@ -622,7 +622,7 @@ async fn wire_call(
 
 #[tokio::test]
 async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(1);
     let mut s2 = SessionState::new(2);

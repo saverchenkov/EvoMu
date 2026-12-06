@@ -73,7 +73,7 @@ async fn sov_call(
 
 #[tokio::test]
 async fn test_fw_insurgency_ambition_victory_and_surrender_ihub() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let fob_sys = 30000012u32;
@@ -228,7 +228,7 @@ async fn test_fw_insurgency_ambition_victory_and_surrender_ihub() {
 
 #[tokio::test]
 async fn test_fw_insurgency_contribution_payout_scaling_and_caps() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let sys_id = 30000012u32;
@@ -351,7 +351,7 @@ async fn test_fw_insurgency_contribution_payout_scaling_and_caps() {
 
 #[tokio::test]
 async fn test_fw_insurgency_fob_lifecycle_docking_and_reinforcement() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let fob_sys = 30000012u32;
@@ -492,7 +492,7 @@ async fn test_fw_insurgency_fob_lifecycle_docking_and_reinforcement() {
 
 #[tokio::test]
 async fn test_fw_insurgency_fob_ambition_and_stronghold_spawns() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let hq_sys = 30000012u32;

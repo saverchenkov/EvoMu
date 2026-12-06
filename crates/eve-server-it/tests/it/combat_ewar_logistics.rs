@@ -91,7 +91,7 @@ fn test_combat_ewar_and_capacitor_warfare_mechanics() {
 
 async fn test_combat_ewar_and_capacitor_warfare_mechanics_impl() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(9201);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -737,7 +737,7 @@ async fn test_blood_raider_sde_nosferatu_override_all_hulls_and_rpc_paths() {
     // parity: feat:combat.nosferatu-drain-cap, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:combat.nosferatu-drain-cap"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(9251);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -888,7 +888,7 @@ async fn test_burst_jammer_t1_t2_radius_fitted_eccm_nonship_filter_multivictim_a
     // parity: feat:combat.ecm-burst-radius, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:combat.ecm-burst-radius"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.set_mechanic_rng_seed(Some(0xEC_B057_2026));
     let kw = HashMap::new();

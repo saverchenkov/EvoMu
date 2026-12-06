@@ -896,8 +896,8 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
     let mut wire = ClientWireSession::from_session(&ctx, wire_sess);
     let kw = HashMap::new();
 
-    // charMgr owner-notes / contact / block wire tests moved to `eve-server-social`.
-    let cases: [(&str, &str, Vec<PyRep>); 10] = [
+    // charMgr owner-notes / contact / block & economy wire tests live in `eve-server-social` / `eve-server-economy`.
+    let cases: [(&str, &str, Vec<PyRep>); 5] = [
         (
             "config",
             "GetMultiCorpTickerNamesEx",
@@ -915,19 +915,6 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
         ),
         ("map", "GetMyExtraMapInfoAgents", vec![]),
         ("map", "GetSecurityModifiedSystems", vec![]),
-        ("planetMgr", "GetPlanetsForChar", vec![]),
-        (
-            "planetMgr",
-            "GMGetSynchedServerState",
-            vec![PyRep::Integer(jita_planet_id)],
-        ),
-        ("industryManager", "GetJob", vec![PyRep::Integer(93_311)]),
-        (
-            "industryManager",
-            "GetJobsByOwner",
-            vec![PyRep::Integer(char_id)],
-        ),
-        ("posMgr", "GetControlTowers", vec![]),
     ];
 
     for (svc, method, args) in &cases {
@@ -947,44 +934,6 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
         assert_eq!(
             dir_rep, wire_rep,
             "{svc}.{method} must satisfy direct == wire natively"
-        );
-    }
-
-    // Also confirm industry job status promotion (1 -> 3 Ready) and terminal failed invention job
-    // (101 Delivered, successfulRuns=0, never promoted to 3) match direct == wire past end_unix.
-    ctx.advance_secs(600);
-    let extract_job = |rep: &PyRep, jid: i64| -> PyRep {
-        match rep {
-            PyRep::List(items) => items
-                .iter()
-                .find(|item| item.dict_get("jobID") == Some(&PyRep::Integer(jid)))
-                .cloned()
-                .unwrap_or_else(|| panic!("missing jobID {jid} in {items:?}")),
-            _ => rep.clone(),
-        }
-    };
-    for (method, arg, jid, expected_status, expected_ok_runs) in [
-        ("GetJob", 93_311_i64, 93_311_i64, 3_i64, 1_i64),
-        ("GetJob", 93_312_i64, 93_312_i64, 101_i64, 0_i64),
-        ("GetJobsByOwner", char_id, 93_311_i64, 3_i64, 1_i64),
-        ("GetJobsByOwner", char_id, 93_312_i64, 101_i64, 0_i64),
-    ] {
-        let args = [PyRep::Integer(arg)];
-        let dir_rep = ctx
-            .dispatch_rpc(&mut dir_sess, "industryManager", None, method, &args, &kw, None)
-            .await
-            .expect("direct job query");
-        let wire_out = wire
-            .call_wire("industryManager", None, method, &args, &kw)
-            .await;
-        assert!(wire_out.marshal_errors.is_empty());
-        let wire_rep = wire_out.rpc_result.expect("wire job query");
-        assert_eq!(dir_rep, wire_rep);
-        let job_rep = extract_job(&dir_rep, jid);
-        assert_eq!(job_rep.dict_get("status"), Some(&PyRep::Integer(expected_status)));
-        assert_eq!(
-            job_rep.dict_get("successfulRuns"),
-            Some(&PyRep::Integer(expected_ok_runs))
         );
     }
 }
@@ -1403,13 +1352,8 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     sess_a.station_id = Some(station_id);
     sess_a.role = service_roles::ROLE_PLAYER_DEFAULT;
 
-    let mut sess_b = SessionState::new(93_372);
-    sess_b.user_id = Some(uid_b);
-    sess_b.character_id = Some(char_b);
-    sess_b.corporation_id = Some(corp_id);
-    sess_b.solar_system_id = Some(sys_id);
-    sess_b.station_id = Some(station_id);
-    sess_b.role = service_roles::ROLE_PLAYER_DEFAULT;
+    let sess_b = SessionState::new(93_372);
+    let _ = (&sess_b, trade_item_id);
 
     let kw = HashMap::new();
     let _ = uid_b;
@@ -1417,120 +1361,6 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     ctx.drain_notifications_for_char(char_b);
 
     let mut notifs = Vec::new();
-
-    // 1 & 2. OnTradeOffer & OnTradeMoneyOffer (trademgr.InitiateTrade, AddItem, OfferMoney, MakeOffer)
-    //        (LSC / corpRecProxy / corpRegistry / accessGroupBookmarkMgr moved to `eve-server-social`).
-    let init_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "trademgr",
-            None,
-            "InitiateTrade",
-            &[PyRep::Integer(char_b)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("InitiateTrade");
-    assert!(matches!(init_rep, PyRep::SubStruct(_)));
-    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
-        .expect("bound trade id") as i64;
-    let trade_id = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "trademgr",
-            None,
-            "List",
-            &[PyRep::Integer(init_bid)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("trademgr.List")
-        .dict_get("tradeContainerID")
-        .and_then(PyRep::as_i64)
-        .expect("tradeContainerID");
-    notifs.extend(ctx.drain_notifications_for_char(char_a));
-    notifs.extend(ctx.drain_notifications_for_char(char_b));
-
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "trademgr",
-        None,
-        "AddItem",
-        &[
-            PyRep::Integer(trade_id),
-            PyRep::Integer(trade_item_id),
-            PyRep::Integer(1),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("AddItem");
-    let add_a = ctx.drain_notifications_for_char(char_a);
-    let add_b = ctx.drain_notifications_for_char(char_b);
-    let expected_add_offer = vec![PyRep::Integer(trade_id), PyRep::List(vec![PyRep::Bool(false), PyRep::Bool(false)])];
-    assert_eq!(
-        add_a.iter().filter(|n| n.event == "OnTradeOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_add_offer]
-    );
-    assert_eq!(
-        add_b.iter().filter(|n| n.event == "OnTradeOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_add_offer]
-    );
-    notifs.extend(add_a);
-    notifs.extend(add_b);
-
-    ctx.dispatch_rpc(
-        &mut sess_b,
-        "trademgr",
-        None,
-        "OfferMoney",
-        &[PyRep::Integer(trade_id), PyRep::Real(2_500.0)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("OfferMoney");
-    let money_a = ctx.drain_notifications_for_char(char_a);
-    let money_b = ctx.drain_notifications_for_char(char_b);
-    let expected_money_offer = vec![PyRep::Integer(trade_id), PyRep::List(vec![PyRep::Real(0.0), PyRep::Real(2_500.0)])];
-    assert_eq!(
-        money_a.iter().filter(|n| n.event == "OnTradeMoneyOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_money_offer]
-    );
-    assert_eq!(
-        money_b.iter().filter(|n| n.event == "OnTradeMoneyOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_money_offer]
-    );
-    notifs.extend(money_a);
-    notifs.extend(money_b);
-
-    ctx.dispatch_rpc(
-        &mut sess_b,
-        "trademgr",
-        None,
-        "MakeOffer",
-        &[PyRep::Integer(trade_id), PyRep::Bool(true)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("MakeOffer");
-    let make_a = ctx.drain_notifications_for_char(char_a);
-    let make_b = ctx.drain_notifications_for_char(char_b);
-    let expected_make_offer = vec![PyRep::Integer(trade_id), PyRep::List(vec![PyRep::Bool(false), PyRep::Bool(true)])];
-    assert_eq!(
-        make_a.iter().filter(|n| n.event == "OnTradeOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_make_offer]
-    );
-    assert_eq!(
-        make_b.iter().filter(|n| n.event == "OnTradeOffer").map(|n| &n.args).collect::<Vec<_>>(),
-        vec![&expected_make_offer]
-    );
-    notifs.extend(make_a);
-    notifs.extend(make_b);
 
     // 6. OnSpecialFX (notify_module_special_fx_started)
     let sfx_scene = crate::outbound_scene_scope::BallparkScene::try_solar_system(sys_id)
@@ -1729,8 +1559,6 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
 
     let registry = all_registered_notifications();
     let target_events = [
-        "OnTradeOffer",
-        "OnTradeMoneyOffer",
         "OnSpecialFX",
         "OnProgressionRoomJoined",
     ];

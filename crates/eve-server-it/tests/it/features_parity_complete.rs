@@ -62,7 +62,7 @@ async fn test_character_creation_lifecycle_selection_home_station() {
         "feat:character.self-destruct-clone",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(41_001);
 
@@ -656,7 +656,7 @@ async fn test_admin_slash_dispatcher_gm_commands_asset_safety_skins() {
         "feat:admin.gm-skin-tools",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // 1. Slash dispatcher authorization check: unprivileged player gets error with no state change
@@ -1091,7 +1091,7 @@ async fn test_navigation_warp_speed_autopilot_waypoints_stargate_cloak() {
         "feat:navigation.gate-cloak",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
 
     // 1. Warp continuous acceleration, cruise, and deceleration physics formula (feat:navigation.warp-speed-formula)
     let mut park = Ballpark::new(30_000_142);
@@ -1319,7 +1319,7 @@ async fn test_account_sso_handshake_multilogin_roles_eula_language_status() {
         "feat:account.launcher-status",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     // 1. SSO Login via OAuth2 PKCE S256 token exchange (feat:account.sso-login)
@@ -1667,7 +1667,7 @@ async fn test_skills_engine_queue_injectors_extractors() {
         "feat:skills.skill-extractor",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     common::grant_legal_active_ship_skills(&ctx, SEED_PILOT);
     let mut sess = SessionState::new(41_002);
@@ -1915,7 +1915,7 @@ async fn test_attributes_remaps_implants_boosters() {
         "feat:attributes.booster-side-effects",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     common::grant_legal_active_ship_skills(&ctx, SEED_PILOT);
     let mut sess = SessionState::new(41_003);
@@ -2188,7 +2188,7 @@ use eve_server::services::space_destiny::{
 use std::collections::HashMap;
 
 fn make_context() -> ServerContext {
-    ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 #[tokio::test]
@@ -2818,7 +2818,7 @@ async fn test_parity_remediation_esi_calendar_rpc_and_http_persistence() {
         "esi:GET /characters/{character_id}/calendar/{event_id}/attendees",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -2953,7 +2953,7 @@ async fn test_parity_remediation_esi_contacts_labels_and_mail_lists() {
         "esi:GET /characters/{character_id}/mail/lists",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -3102,7 +3102,7 @@ async fn test_parity_remediation_esi_corp_governance_roles_limit_and_sov_map() {
         "esi:GET /sovereignty/map",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -3374,7 +3374,7 @@ async fn test_parity_remediation_esi_corp_blueprints_and_structures_live_rpcs() 
         "esi:GET /corporations/{corporation_id}/structures",
     ]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -3555,7 +3555,7 @@ async fn test_parity_remediation_esi_corp_blueprints_and_structures_live_rpcs() 
 
 #[tokio::test]
 async fn test_parity_remediation_quasar_title_definitions_and_space_cdn() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let mut s = crate::common::gateway_session(&ctx, 70_202, 90_000_001, Some(98_000_001), false);
@@ -3618,7 +3618,7 @@ async fn test_parity_remediation_quasar_title_definitions_and_space_cdn() {
 async fn test_parity_remediation_quasar_freelance_projects_and_item_delivery() {
     // Regression only (seeded); the freelance quasar rows are attested live in quasar_freelance_and_corporation_live.rs.
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let manager_id = 90_000_001_i64;
@@ -3780,7 +3780,7 @@ async fn test_parity_remediation_quasar_payment_schedules_tokens_and_store() {
         "quasar:eveProto/generated/eve_public/payment/token/api/notices_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -4046,7 +4046,7 @@ async fn quasar_rpc(
 async fn test_canonical_plan_c5_and_mn01_mining_sde_and_asteroid_belts() {
     eve_testkit::attest(&["plan:C-5", "plan:MN-01"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sde = &ctx.sde;
 
     // MN-01: Veldspar (1230) -> Tritanium (34) only with portionSize 100
@@ -4109,7 +4109,7 @@ async fn test_canonical_plan_c5_and_mn01_mining_sde_and_asteroid_belts() {
 async fn test_canonical_plan_q3_q4_q7_q8_quasar_packages_dispatch() {
     eve_testkit::attest(&["plan:Q-3", "plan:Q-4", "plan:Q-7", "plan:Q-8"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = common::gateway_session(&ctx, 10, 90_000_001, Some(1_000_009), true);
 
     // Negative check: unauthenticated requests fail with STATUS_UNAUTHORIZED
@@ -4240,7 +4240,7 @@ async fn test_canonical_plan_t8_t9_t10_t11_harnesses_and_oracles() {
 
     // T-8 & T-9: Conservation, transactional atomicity, and crash/restart persistence
     let (initial_isk, initial_plex) = {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         let (before_isk, before_plex) = ctx
             .db
@@ -4297,7 +4297,7 @@ async fn test_canonical_plan_t8_t9_t10_t11_harnesses_and_oracles() {
 
     // T-9: Crash/restart recovery preserves state across SQLite reopen
     {
-        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (restarted_isk, restarted_plex) = ctx2
             .db
             .with_snapshot(|snap| {
@@ -4312,7 +4312,7 @@ async fn test_canonical_plan_t8_t9_t10_t11_harnesses_and_oracles() {
     let _ = std::fs::remove_file(&db_path);
 
     // T-10: Client-expectation oracle (Quasar envelope metadata & RPC contract)
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut authed = common::gateway_session(&ctx, 20, 90_000_001, Some(1_000_009), true);
     let resp = quasar_rpc(
         &ctx,
@@ -4355,7 +4355,7 @@ async fn test_canonical_plan_t8_t9_t10_t11_harnesses_and_oracles() {
 // =========================================================================
 #[tokio::test]
 async fn test_canonical_rpc_and_notify_dispatch() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
 
@@ -4505,7 +4505,7 @@ async fn send_quasar(ctx: &ServerContext, sess: &mut SessionState, type_url: &st
 
 #[tokio::test]
 async fn test_plan_e5_agent_finder_and_conversation_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -4650,7 +4650,7 @@ async fn test_plan_esi5_corp_structures_timers_and_starbase_detail() {
     // parity: plan:ESI-5
     eve_testkit::attest(&["plan:ESI-5"]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -4782,7 +4782,7 @@ async fn test_plan_q5_social_and_organization_quasar_packages() {
     // parity: plan:Q-5
     eve_testkit::attest(&["plan:Q-5"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -4869,7 +4869,7 @@ async fn test_plan_q6_economy_and_industry_quasar_packages() {
     // parity: plan:Q-6
     eve_testkit::attest(&["plan:Q-6"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -5411,7 +5411,7 @@ async fn test_plan_t6_z6_client_harness_and_journeys() {
 #[tokio::test]
 async fn test_plan_esi7_fleets_and_ui_navigation() {
     eve_testkit::attest(&["plan:ESI-7"]);
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     let router = EsiRouter::new(Arc::clone(&ctx));
@@ -5516,7 +5516,7 @@ async fn test_plan_esi7_fleets_and_ui_navigation() {
 #[tokio::test]
 async fn test_plan_q9_cosmetics_and_app_infrastructure() {
     eve_testkit::attest(&["plan:Q-9"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess =
         crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), false);
@@ -5767,7 +5767,7 @@ async fn test_plan_z3_destiny_binary_stream_ball_mode() {
 
 #[tokio::test]
 async fn test_end_to_end_feature_verification() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Character lifecycle creation with starting race, bloodline, and skills
     let school_id = ctx.sde.schools.values().find(|s| s.race_id == 1).unwrap().school_id;

@@ -186,7 +186,7 @@ fn find_notification_frames<'a>(
 async fn beyonce_bind_emits_setstate_before_call_rsp() {
     // parity: rpc:beyonce.Bind, destiny:SetState, journey:launch_login
     eve_testkit::attest(&["journey:launch_login", "destiny:SetState"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -253,7 +253,7 @@ async fn beyonce_bind_emits_setstate_before_call_rsp() {
 async fn space_login_getallinfo_counts_and_no_item_change_churn() {
     // parity: feat:dogma.location-prime, notify:OnServerBrainUpdated, notify:OnGodmaShipEffect, notify:OnItemChange
     eve_testkit::attest(&["feat:dogma.location-prime"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -376,7 +376,7 @@ async fn space_login_getallinfo_counts_and_no_item_change_churn() {
 async fn getformations_bootstrap_is_not_replayed_by_bind() {
     // parity: rpc:beyonce.GetFormations, rpc:beyonce.Bind, destiny:SetState
     eve_testkit::attest(&["rpc:beyonce.GetFormations", "destiny:SetState"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -435,7 +435,7 @@ async fn getformations_bootstrap_is_not_replayed_by_bind() {
 async fn update_state_request_sends_setstate_without_addballs2() {
     // parity: rpc:beyonce.UpdateStateRequest, destiny:SetState, destiny:AddBalls2
     eve_testkit::attest(&["rpc:beyonce.UpdateStateRequest", "destiny:SetState"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -475,7 +475,7 @@ async fn update_state_request_sends_setstate_without_addballs2() {
 async fn login_into_lagged_system_rebases_once() {
     // parity: notify:DoSimClockRebase, rpc:beyonce.Bind, journey:launch_login
     eve_testkit::attest(&["notify:DoSimClockRebase", "journey:launch_login"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -519,7 +519,7 @@ async fn login_into_lagged_system_rebases_once() {
 async fn offline_player_ships_hidden_until_login() {
     // parity: feat:serverops.persistence, destiny:SetState, journey:launch_login
     eve_testkit::attest(&["feat:serverops.persistence", "destiny:SetState"]);
-    let ctx1 = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx1 = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx1);
     let _guard1 = teardown_guard(&ctx1);
 
@@ -527,7 +527,7 @@ async fn offline_player_ships_hidden_until_login() {
         setup_space_pilot_logged_out(&ctx1, 56_001, 91_006_001, RIFTER_TYPE, TEST_SYS_A).await;
 
     // Cold-restart context sharing persisted DB; Pilot A is offline in space.
-    let ctx2 = ServerContext::with_sde_and_repository(ctx1.sde.clone(), ctx1.db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_sde_and_repository(ctx1.sde.clone(), ctx1.db.clone()).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx2);
     let _guard2 = teardown_guard(&ctx2);
 
@@ -564,7 +564,7 @@ async fn offline_player_ships_hidden_until_login() {
 async fn space_boarding_consumes_pod_and_keeps_ballpark() {
     // parity: feat:ships.board-in-space, destiny:SetState
     eve_testkit::attest(&["feat:ships.board-in-space"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -718,7 +718,7 @@ async fn stargate_jump_concurrent_displacement_prevents_dual_ball_and_preserves_
         has_active_disconnected_ship, tick_background_cluster_with_step,
     };
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
 

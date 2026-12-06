@@ -136,7 +136,7 @@ async fn test_industry_blueprint_copying_me_te_and_repackage() {
         "feat:industry.blueprint-te-research",
         "feat:industry.blueprint-pack-unpack",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -292,7 +292,7 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         "feat:industry.capital-component-construction",
         "feat:industry.capital-core-temperature-components",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -697,7 +697,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             "feat:pi.command-center-import-export-pad",
             "feat:pi.planet-type-resource-restrictions",
         ]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -821,11 +821,11 @@ pub(crate) mod pi_command_center_budget_launchpads {
         // 3. Command Center 500 m3 one-way orbital launch (flat 15% NPC export fee, independent of POCO rates) vs Spaceport Launchpad 10,000 m3 bidirectional transfer
         ctx.db.with_mut_snapshot(|snap| {
             seed_item(snap, 3645, char_id, ship_id, InventoryFlag::Cargo, 100, false, false, None);
-            let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 0);
+            let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 0);
             if let Some(pin) = net.pins.first_mut() {
                 pin.contents.insert(3645, 1_000);
             }
-            eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+            eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
         });
         let cc_cap_err = ctx
             .dispatch_rpc(
@@ -910,7 +910,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             "feat:pi.extractor-head-placement-and-decay",
             "feat:pi.schematic-input-output-routing",
         ]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -1140,7 +1140,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             .collect();
 
         ctx.db.with_mut_snapshot(|snap| {
-            let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 5);
+            let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 5);
             if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == store_id) {
                 pin.contents.insert(2268, 6_000);
                 pin.contents.insert(3645, 80);
@@ -1149,7 +1149,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
                     pin.contents.insert(in_tid, in_qty * 2);
                 }
             }
-            eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+            eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
             if let Some(col) = snap.planetary_colonies.get_mut(&(char_id, JITA_PLANET_ID)) {
                 col.last_extracted_unix = ctx.now_unix();
             }
@@ -1257,7 +1257,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
             "feat:pi.customs-office-tax-and-standings",
             "feat:pi.poco-customs-office-tax-rates",
         ]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let owner_char = 90_000_001;
@@ -1578,7 +1578,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
     async fn test_wallet_evermarks_and_item_trader() {
         // parity: feat:wallet.item-trader
         eve_testkit::attest(&["feat:wallet.item-trader"]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -2073,14 +2073,14 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             "feat:industry.scc-surcharge-alpha-tax",
             "feat:industry.fulcrum-pirate-ship-bonus",
         ]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
         let mut sess = setup_pilot(&ctx, 703, "demo", "demo-secret", char_id).await;
 
         let rifter_mats = ctx.sde.blueprints[&RIFTER_BP_TYPE_ID].activities["manufacturing"].materials.clone();
-        let expected_eiv_1_run = eve_server::services::industry_pi::compute_blueprint_eiv_per_run(
+        let expected_eiv_1_run = eve_server_economy::services::industry_pi::compute_blueprint_eiv_per_run(
             &ctx,
             &ctx.sde.blueprints[&RIFTER_BP_TYPE_ID],
             1,
@@ -2237,7 +2237,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             "feat:industry.job-pause-on-service-offline",
             "feat:industry.mutaplasmid-stat-roll",
         ]);
-        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -2438,7 +2438,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             if let Some(st) = snap.structures.get_mut(&raitaru_id) {
                 st.fuel_blocks = 0;
             }
-            eve_server::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states_on_service_change(
+            eve_server_economy::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states_on_service_change(
                 snap,
                 pause_now,
             );
@@ -2456,7 +2456,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
                 st.fuel_blocks = 1_000;
             }
             snap.module_online_states.insert(svc_id, true);
-            eve_server::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states_on_service_change(
+            eve_server_economy::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states_on_service_change(
                 snap,
                 resume_now,
             );

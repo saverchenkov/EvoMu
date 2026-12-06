@@ -21,7 +21,7 @@ async fn test_alliances_lifecycle_governance_contacts_bulletins_and_rankings() {
         "feat:alliance.alliance-close",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess1 = SessionState::new(901);
     common::login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;
@@ -302,7 +302,7 @@ async fn test_wars_declaration_hq_eligibility_mutual_peace_allies_and_stats() {
         "feat:corporation.corp-ally-cost",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess1 = SessionState::new(911);
     common::login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;
@@ -621,7 +621,7 @@ async fn run_corporation_deliveries_and_governance_suite() -> (bool, bool, i64, 
         "feat:corporation.corp-employment-records",
         "feat:corporation.corp-close",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -930,7 +930,7 @@ async fn run_corporation_deliveries_and_governance_suite() -> (bool, bool, i64, 
 #[tokio::test]
 async fn test_access_group_bookmarks_full_lifecycle_and_management() {
     // parity: rpc:accessGroupBookmarkMgr.BookmarkStaticLocation, rpc:accessGroupBookmarkMgr.UpdateBookmark, rpc:accessGroupBookmarkMgr.DeleteBookmarks, rpc:accessGroupBookmarkMgr.GetFolderInfo, rpc:accessGroupBookmarkMgr.SearchFoldersWithAdminAccess, rpc:accessGroupBookmarkMgr.UpdateFolder, rpc:accessGroupBookmarkMgr.UpdateSubfolder, rpc:accessGroupBookmarkMgr.UpdateKnownFolderState
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess1 = SessionState::new(981);
@@ -1006,7 +1006,7 @@ async fn test_access_group_bookmarks_full_lifecycle_and_management() {
 #[tokio::test]
 async fn test_corp_registry_members_and_tracking() {
     // parity: rpc:corpRegistry.GetMember, rpc:corpRegistry.GetMembersPaged, rpc:corpRegistry.GetMembersByIds, rpc:corpRegistry.GetMemberIDsByQuery, rpc:corpRegistry.GetMemberTrackingInfo, rpc:corpRegistry.GetMemberTrackingInfoSimple, rpc:corpRegistry.GetInfoWindowDataForChar, rpc:corpRegistry.UpdateMembers, rpc:corpRegistry.CanBeKickedOut, rpc:corpRegistry.GetPendingAutoKicks
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess1 = SessionState::new(1101);
     common::login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;
@@ -1044,7 +1044,7 @@ async fn test_corp_registry_members_and_tracking() {
 #[tokio::test]
 async fn test_corp_registry_operations_kills_and_naming() {
     // parity: rpc:corpRegistry.GetMyApplications, rpc:corpRegistry.GetOldApplications, rpc:corpRegistry.GetMyOldApplications, rpc:corpRegistry.DeleteAllianceApplication, rpc:corpRegistry.GetAggressionSettings, rpc:corpRegistry.UpdateCorporationAbilities, rpc:corpRegistry.GetSuggestedAllianceShortNames, rpc:corpRegistry.GetSuggestedTickerNames, rpc:corpRegistry.GetEveOwners, rpc:corpRegistry.GetRecentKills, rpc:corpRegistry.GetRecentLosses, rpc:corpRegistry.SetAccountKey, rpc:corpRegistry.KickOutMembers
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess1 = SessionState::new(1101);
     common::login_pilot(&ctx, &mut sess1, "demo", "demo-secret").await;

@@ -1,4 +1,4 @@
-use eve_server::services::wallet_serverops::*;
+use eve_server_economy::services::wallet_serverops::*;
 use eve_machonet::SessionState;
 use eve_server::router::ServerContext;
 use eve_db::{
@@ -14,7 +14,7 @@ use std::sync::Arc;
 fn make_test_context() -> ServerContext {
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn char_session(char_id: i64, corp_id: i64) -> SessionState {

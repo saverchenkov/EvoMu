@@ -333,9 +333,7 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
         ("keeper", "GetLevelEditor"),
         ("dungeon", "DEGetDungeons"),
         ("sessionMgr", "EndAllGameSessions"),
-        ("contractProxy", "GM_ExpireContract"),
         ("timeControl", "AdvanceClock"),
-        ("raffleMgr", "QA_SeedRaffles"),
         ("userSvc", "CreateRedeemTokenQA"),
         ("serviceGatewayMgr", "qa_enable_hijack_mode"),
     ] {
@@ -622,7 +620,6 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
     wal_corp.ceo_id = 90_000_001;
     wal_corp.members.insert(90_000_001);
     wal_corp.set_division_balance(1, eve_db::IskCents::from_isk(100_000));
-    let initial_bal = wal_ch.balance;
     let wal_acct = ctx.db.with_snapshot(|snap| {
         snap.accounts
             .iter()
@@ -659,13 +656,14 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
     let wal_err = wal_ctx
         .dispatch_rpc(
             &mut wal_sess,
-            "account",
+            "charFittingMgr",
             None,
-            "GiveCashFromCorpAccount",
+            "SaveFitting",
             &[
-                PyRep::Integer(90_000_001),
-                PyRep::Real(500.0),
-                PyRep::Integer(1000),
+                PyRep::String("WALFit".into()),
+                PyRep::Integer(587),
+                PyRep::String("WAL rollback test".into()),
+                PyRep::List(vec![]),
             ],
             &kw,
             None,
@@ -680,7 +678,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
     );
     assert!(wal_ctx
         .db
-        .with_snapshot(|s| s.characters[&90_000_001].balance == initial_bal && s.wallet_journal.is_empty()));
+        .with_snapshot(|s| s.saved_fittings.is_empty()));
     assert_eq!(wal_ctx.pending_notifications.read().unwrap()[&90_000_001].len(), 1);
     assert!(wal_ctx.has_scanned_signature(90_000_001, 30_000_142, 777));
     drop(wal_ctx);
@@ -690,7 +688,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
 }
 
 #[tokio::test]
-async fn market_get_orders_cached_result_and_station_dock_undock_excludes_self() {
+async fn station_dock_undock_excludes_self_notification() {
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     let char_a = 90_000_001_i64;
     let char_b = 90_000_002_i64;
@@ -717,53 +715,6 @@ async fn market_get_orders_cached_result_and_station_dock_undock_excludes_self()
     sess_a.region_id = Some(10_000_002);
     sess_a.live_notify_listener = true;
     let kw = HashMap::new();
-
-    // 1. marketProxy.GetOrders & GetPlexOrders over machoNet:26000 return V24 CachedMethodCallResult (#954, #789)
-    for (method, call_args) in [
-        ("GetOrders", vec![PyRep::Integer(34)]),
-        ("GetPlexOrders", vec![]),
-    ] {
-        let rep = ctx
-            .dispatch_rpc(
-                &mut sess_a,
-                "marketProxy",
-                None,
-                method,
-                &call_args,
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .expect(method);
-        match rep {
-            PyRep::Object { type_name, args } => {
-                assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
-                if let PyRep::Tuple(items) = *args {
-                    assert_eq!(items.len(), 3);
-                    if let PyRep::Dict(entries) = &items[0] {
-                        let vc = entries
-                            .iter()
-                            .find(|(k, _)| k.as_str() == Some("versionCheck"))
-                            .map(|(_, v)| v);
-                        assert_eq!(
-                            vc,
-                            Some(&PyRep::Tuple(vec![
-                                PyRep::String("always".into()),
-                                PyRep::None,
-                                PyRep::None,
-                            ]))
-                        );
-                    } else {
-                        panic!("expected versionCheck dict in CachedMethodCallResult");
-                    }
-                    assert!(matches!(items[1], PyRep::SubStream(_)));
-                } else {
-                    panic!("expected 3-tuple args in CachedMethodCallResult");
-                }
-            }
-            other => panic!("expected V24 CachedMethodCallResult, got {other:?}"),
-        }
-    }
 
     // 2. Undock and Dock emit OnCharNoLongerInStation / OnCharNowInStation to station peers but NOT to self (#790)
     let _ = ctx.drain_notifications_for_char(char_a);

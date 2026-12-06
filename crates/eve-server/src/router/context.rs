@@ -54,7 +54,7 @@ pub struct BoundObjectEntry {
     pub oid_str: String,
     pub ref_id: i64,
     /// `true` only when `inventory_bound` explicitly bound a synthetic V24 ghost-fitting stub (`#1631`).
-    pub(crate) is_simulated_stub: bool,
+    pub is_simulated_stub: bool,
 }
 
 impl BoundObjectEntry {
@@ -2566,7 +2566,7 @@ impl ServerContext {
         }
     }
 
-    pub(crate) fn invalidate_ship_fitting_cache_only(&self, ship_id: i64) {
+    pub fn invalidate_ship_fitting_cache_only(&self, ship_id: i64) {
         self.ship_fittings
             .write()
             .unwrap_or_else(|e| e.into_inner())

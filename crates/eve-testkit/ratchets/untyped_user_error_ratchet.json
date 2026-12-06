@@ -3,6 +3,8 @@
   "owning_issue": 929,
   "description": "Per-file falling baseline for non-test BridgeRpcError::user_error( sites under crates/eve-server/src (#929, #1538). Missing file = 0; tightened mechanically after landing.",
   "files": {
+    "crates/eve-server-economy/src/services/hypernet_raffle_ops.rs": 13,
+    "crates/eve-server-economy/src/services/industry_rigs.rs": 1,
     "crates/eve-server-social/src/services/character_certificates.rs": 1,
     "crates/eve-server-social/src/services/character_contacts_helpers.rs": 2,
     "crates/eve-server-social/src/services/character_energy.rs": 1,
@@ -36,8 +38,6 @@
     "crates/eve-server/src/services/fitting_ships_mastery.rs": 3,
     "crates/eve-server/src/services/fleet_social_scanning.rs": 1,
     "crates/eve-server/src/services/fw_gameplay_insurgency.rs": 3,
-    "crates/eve-server/src/services/hypernet_raffle_ops.rs": 13,
-    "crates/eve-server/src/services/industry_rigs.rs": 1,
     "crates/eve-server/src/services/inventory_bound.rs": 1,
     "crates/eve-server/src/services/inventory_fitting.rs": 3,
     "crates/eve-server/src/services/inventory_stacking.rs": 2,

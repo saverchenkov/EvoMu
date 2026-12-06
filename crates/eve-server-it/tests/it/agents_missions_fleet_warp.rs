@@ -25,6 +25,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn test_ctx() -> ServerContext {
     ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::with_demo_seed()))
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 

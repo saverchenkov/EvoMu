@@ -100,7 +100,7 @@ async fn test_esi3_dogma_insurance_killmails_sovereignty_routes_and_wars() {
     // parity: feat:esi.sovereignty.map
     // parity: esi:GET /wars/{war_id}
     // parity: esi:GET /wars/{war_id}/killmails, feat:esi.wars.killmails, rpc:sovMgr.AcquireSkyhooks
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -788,7 +788,7 @@ async fn test_esi3_universe_hierarchy_celestials_stargates_structures_and_bulk_r
     // parity: esi:GET /universe/regions, esi:GET /universe/regions/{region_id}
     // parity: esi:GET /universe/constellations, esi:GET /universe/constellations/{constellation_id}
     // parity: esi:GET /universe/systems, esi:GET /universe/systems/{system_id}, feat:esi.universe.regions-constellations-systems
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -931,7 +931,7 @@ async fn test_esi3_universe_celestials_stargates_structures_and_bulk_resolution(
     // parity: esi:GET /universe/structures, esi:GET /universe/structures/{structure_id}
     // parity: esi:GET /universe/factions, esi:GET /universe/bloodlines, esi:GET /universe/ancestries
     // parity: esi:POST /universe/names, esi:POST /universe/ids, feat:esi.universe.names-ids
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();

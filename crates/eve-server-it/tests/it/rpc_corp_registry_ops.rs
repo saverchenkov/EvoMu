@@ -77,7 +77,7 @@ async fn test_corp_registry_monikers_introspection_and_actions() {
     // parity: rpc:corpRegistry.UnBind
     // parity: rpc:corpRegistry.Unbind
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 62_001, "demo", "demo-secret", PILOT_1).await;
     let corp_id = sess.corporation_id.unwrap_or(1_000_009);
 
@@ -152,7 +152,7 @@ async fn test_corp_registry_kills_naming_and_owners() {
     // parity: rpc:corpRegistry.GetEveOwners
     // parity: rpc:corpRegistry.ExecuteActions
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 62_002, "demo", "demo-secret", PILOT_1).await;
 
     // Create corporation
@@ -606,7 +606,7 @@ async fn test_corp_registry_kills_naming_and_owners() {
         let repo = std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("open_sqlite"));
         let seed_snap = eve_db::WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         repo.with_mut_snapshot(|snap| *snap = seed_snap);
-        let ctx_db = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx_db = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx_db);
         let mut s_db = select_pilot(&ctx_db, 1891, "demo", "demo-secret", PILOT_1).await;
         let created_db = rpc(&ctx_db, &mut s_db, "corpRegistry", "AddCorporation", &[PyRep::String("Durable Corp Ops".into()), PyRep::String("DCOP".into()), PyRep::Real(0.05)]).await.expect("AddCorporation");
@@ -621,7 +621,7 @@ async fn test_corp_registry_kills_naming_and_owners() {
         drop(ctx_db);
 
         let repo_reloaded = std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("reload sqlite"));
-        let ctx_reloaded = ServerContext::with_repository(repo_reloaded).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx_reloaded = ServerContext::with_repository(repo_reloaded).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut s_rel = select_pilot(&ctx_reloaded, 1892, "demo", "demo-secret", PILOT_1).await;
         let contacts = rpc(&ctx_reloaded, &mut s_rel, "corpRegistry", "GetCorporateContacts", &[]).await.expect("GetCorporateContacts after reload");
         assert!(matches!(contacts, PyRep::IndexRowset { ref key_column, .. } if key_column == "contactID"));

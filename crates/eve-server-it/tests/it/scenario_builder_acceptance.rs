@@ -20,7 +20,7 @@ use crate::scenario_common::ServerScenarioBackend;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preset_combat_pilot_in_space_locks_and_activates_weapon() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::new(&ctx);
     let mut scenario = ScenarioBuilder::combat_pilot_in_space().build(&mut backend).await;
@@ -121,7 +121,7 @@ async fn preset_combat_pilot_in_space_locks_and_activates_weapon() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preset_industrialist_docked_installs_manufacturing_job() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::new(&ctx);
     let mut scenario = ScenarioBuilder::industrialist_docked(&ctx.sde).build(&mut backend).await;
@@ -142,7 +142,7 @@ async fn preset_industrialist_docked_installs_manufacturing_job() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preset_corporation_director_performs_director_actions() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::from_test_ctx(&ctx);
     let mut scenario = ScenarioBuilder::corporation_director().build(&mut backend).await;
@@ -165,7 +165,7 @@ async fn preset_corporation_director_performs_director_actions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preset_two_pilots_in_fleet_coordinates_broadcast() {
-    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::from_test_ctx(&ctx);
     let mut scenario = ScenarioBuilder::two_pilots_in_fleet().build(&mut backend).await;
@@ -187,7 +187,7 @@ async fn preset_two_pilots_in_fleet_coordinates_broadcast() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn negative_legal_fixture_checks_live_snapshot() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::new(&ctx);
     let mut scenario = ScenarioBuilder::combat_pilot_in_space().build(&mut backend).await;
@@ -263,7 +263,7 @@ async fn negative_legal_fixture_checks_live_snapshot() {
 async fn omega_actor_trains_multiple_omega_skills_and_skill_gated_charges() {
     use eve_testkit::scenario::{ActorSpec, CorpSetup, ShipLoadoutSpec};
 
-    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::from_test_ctx(&ctx);
 
@@ -329,7 +329,7 @@ async fn corp_join_actor_promotes_delayed_division_roles_after_stasis() {
     use eve_db::corp_roles;
     use eve_testkit::scenario::{ActorSpec, CorpSetup};
 
-    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::from_test_ctx(&ctx);
 
@@ -379,7 +379,7 @@ async fn corp_join_actor_promotes_delayed_division_roles_after_stasis() {
 
 #[test]
 fn deterministic_seed_and_sde_pick_reproducibility() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p1 = ctx.sde.lowest_matching_type(|t| t.published && t.category_id == 6 && t.group_id == 25).expect("frigate");
     let p2 = ctx.sde.lowest_matching_type(|t| t.published && t.category_id == 6 && t.group_id == 25).expect("frigate");
     assert_eq!(p1.type_id, p2.type_id);
@@ -398,7 +398,7 @@ fn deterministic_seed_and_sde_pick_reproducibility() {
 
 #[test]
 fn deterministic_sde_pick_invariant_across_distinct_hash_seeds() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // Collect published frigates and modules in deterministic sorted order, then populate 10
     // HashMaps with distinct RandomState::new() hash seeds and alternating forward/reverse order.
@@ -609,7 +609,7 @@ fn deterministic_sde_pick_invariant_across_distinct_hash_seeds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_fixture_clock_offset_separates_sim_and_wall_notifications_at_tidi_1() {
-    let ctx = TestContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut backend = ServerScenarioBackend::new(&ctx);
     let mut scenario = ScenarioBuilder::combat_pilot_in_space().build(&mut backend).await;

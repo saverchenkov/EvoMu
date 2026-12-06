@@ -98,7 +98,7 @@ async fn test_action_plan_ch1_to_ch5_character_skills_and_gm() {
         "plan:CH-4",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9101);
@@ -502,7 +502,7 @@ async fn test_action_plan_p1_to_p5_wire_protocol_cache_notifications() {
         "plan:P-5",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
@@ -710,7 +710,7 @@ async fn test_action_plan_p6_p7_native_handshake_and_destiny_binary() {
     // parity: plan:P-6, plan:P-7
     eve_testkit::attest(&["plan:P-6", "plan:P-7"]);
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind macho listener");
@@ -866,7 +866,7 @@ async fn test_action_plan_p6_p7_native_handshake_and_destiny_binary() {
 async fn test_action_plan_mn01_to_mn05_mining_static_belts_cycles_holds() {
     // (rpc tags covered by ledger attestations)
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot_session(&ctx, 9103, char_id).await;
@@ -1049,7 +1049,7 @@ async fn test_action_plan_mn01_to_mn05_mining_static_belts_cycles_holds() {
 async fn test_action_plan_mn06_to_mn18_crystals_skills_ice_npc_missions() {
     // (rpc tags covered by ledger attestations)
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot_session(&ctx, 9104, char_id).await;

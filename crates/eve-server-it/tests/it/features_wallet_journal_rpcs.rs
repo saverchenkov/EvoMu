@@ -49,7 +49,7 @@ async fn test_ui_star_map_data_and_map_stats() {
     // parity: feat:ui.star-map-data, feat:ui.map-stats
     eve_testkit::attest(&["feat:ui.star-map-data", "feat:ui.map-stats"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_pilot(&ctx, 9101, "demo", "demo-secret", P1).await;
     let jita: u32 = 30_000_142;
 
@@ -196,7 +196,7 @@ async fn test_ui_neocom_badges_info_panels_and_photo_mode() {
     // parity: feat:ui.neocom-badges
     eve_testkit::attest(&["feat:ui.neocom-badges"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_pilot(&ctx, 9102, "demo", "demo-secret", P1).await;
     let now_u = ctx.now_unix();
 
@@ -299,7 +299,7 @@ async fn test_removed_medical_clone_grades_and_session_changes() {
         "feat:serverops.session-changes",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_pilot(&ctx, 9103, "demo", "demo-secret", P1).await;
 
     let isk_before = rpc(&ctx, &mut s, "account", "GetCashBalance", &[PyRep::Bool(false)])
@@ -383,7 +383,7 @@ async fn test_admin_gm_tournament_lifecycle() {
     // parity: feat:admin.gm-tournament
     eve_testkit::attest(&["feat:admin.gm-tournament"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut gm = select_pilot(&ctx, 9104, "demo", "demo-secret", P1).await;
     gm.role = u64::MAX;
 
@@ -503,7 +503,7 @@ async fn test_ui_browser_lockdown_policy_and_persistence() {
         "rpc:browserLockdownSvc.GetFlaggedSitesHash",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut unauth = SessionState::new(9200);
     assert!(rpc(&ctx, &mut unauth, "browserLockdownSvc", "IsBrowserInLockdown", &[]).await.is_err());
 
@@ -569,7 +569,7 @@ async fn test_ui_search_and_agency_content_warp() {
         "rpc:custom_agency_provider.warp_to_content",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_pilot(&ctx, 9210, "demo", "demo-secret", P1).await;
 
     // 1. search.Query & search.QuickQuery
@@ -612,7 +612,7 @@ async fn test_ui_search_and_agency_content_warp() {
 
 #[tokio::test]
 async fn test_stargate_jump_records_single_map_history_jump() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select_pilot(&ctx, 9230, "demo", "demo-secret", P1).await;
     rpc(&ctx, &mut s, "stationSvc", "Undock", &[]).await.expect("Undock");
     let ship_id = s.ship_id.expect("ship_id");

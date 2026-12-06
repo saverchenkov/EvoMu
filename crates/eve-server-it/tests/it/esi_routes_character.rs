@@ -28,7 +28,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
     // parity: esi:GET /characters/{character_id}/ship, feat:esi.location.ship, esi:GET /corporations/{corporation_id}/wallets
     // parity: esi:GET /characters/{character_id}/fittings, feat:esi.fittings.list, esi:GET /characters/{character_id}/mail, esi:POST /characters/{character_id}/mail, esi:GET /characters/{character_id}/mail/{mail_id}
     // parity: esi:POST /characters/{character_id}/fittings, esi:DELETE /characters/{character_id}/fittings/{fitting_id}, feat:esi.fittings.write, rpc:invbroker.SetLabel, rpc:structureCynoBeaconMgr.CmdJumpToStructureBeacon
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();

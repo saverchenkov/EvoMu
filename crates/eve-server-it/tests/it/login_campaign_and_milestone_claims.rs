@@ -12,7 +12,7 @@ const PILOT_ID: i64 = 90_000_001;
 const JITA_STATION: i64 = 60_003_760;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

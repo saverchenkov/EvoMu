@@ -136,7 +136,7 @@ async fn setup_pilot_session(
 
 #[tokio::test]
 async fn test_fighter_heavy_long_range_bomb_and_tube_rearm_repair() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -391,7 +391,7 @@ async fn test_fighter_heavy_long_range_bomb_and_tube_rearm_repair() {
 
 #[tokio::test]
 async fn test_support_fighter_abilities_and_space_superiority() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

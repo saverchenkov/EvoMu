@@ -235,7 +235,7 @@ async fn test_pve_agent_levels_standing_gates_and_faction_losses() {
         "feat:pve.mission-faction-standing-loss",
         "feat:pve.mission-storyline",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2101, char_id)
@@ -431,7 +431,7 @@ async fn test_pve_agent_levels_standing_gates_and_faction_losses() {
 async fn test_pve_mining_missions_career_and_data_centers() {
     // parity: feat:pve.mission-mining, feat:pve.career-agents, feat:pve.data-centers
     eve_testkit::attest(&["feat:pve.mission-mining", "feat:pve.career-agents", "feat:pve.data-centers"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 2102, char_id)
@@ -608,7 +608,7 @@ async fn test_pve_mining_missions_career_and_data_centers() {
 async fn test_pve_research_locator_and_epic_arcs() {
     // parity: feat:pve.research-agents, feat:pve.locator-agents, feat:pve.epic-arcs
     eve_testkit::attest(&["feat:pve.research-agents", "feat:pve.locator-agents", "feat:pve.epic-arcs"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let target_char_id = 90_000_002_i64;
@@ -890,7 +890,7 @@ async fn test_pve_research_locator_and_epic_arcs() {
 
 #[tokio::test]
 async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_guards() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let mut sess = auth_pilot_harness(&ctx, 7_701, char_id)

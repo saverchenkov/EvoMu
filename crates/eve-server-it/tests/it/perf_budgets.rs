@@ -23,7 +23,7 @@ fn new_perf_ctx() -> TestContext {
         eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"),
     );
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = TestContext::with_sde_and_repository_rate_budget_disabled(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::with_sde_and_repository_rate_budget_disabled(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     // Construct with `RpcRateLimitPolicy::Unlimited` so multi-thousand-call latency benchmarks
     // neither trip `RateLimited` nor pay `rpc_rate_limiter` mutex overhead.

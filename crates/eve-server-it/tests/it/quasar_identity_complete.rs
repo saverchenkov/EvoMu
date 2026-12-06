@@ -47,7 +47,7 @@ fn build_public_request(now_unix: u64, type_name: &str, payload_value: Vec<u8>) 
 
 #[tokio::test]
 async fn test_q3_auth_login_device() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 
@@ -147,7 +147,7 @@ async fn test_q3_auth_login_device() {
 
 #[tokio::test]
 async fn test_q3_user_accounts_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_003);
@@ -211,7 +211,7 @@ async fn test_q3_user_license_and_subscription() {
         "quasar:eveProto/generated/eve_public/user/license/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_004);
@@ -286,7 +286,7 @@ async fn test_q3_user_license_and_subscription() {
 
 #[tokio::test]
 async fn test_q3_entitlements_omega_and_membership() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_005);
@@ -705,7 +705,7 @@ async fn test_q3_payment_purchase_and_schedules() {
         "quasar:eveProto/generated/eve_public/payment/token/api_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_006);
@@ -844,7 +844,7 @@ async fn test_q3_plex_vault_and_isk_wallets() {
         "quasar:eveProto/generated/eve_public/plex/vault/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_007);
@@ -968,7 +968,7 @@ async fn test_q3_plex_vault_and_isk_wallets() {
 async fn test_q3_store_categories_and_products() {
     // Exercises Quasar store.category.api and store.product.api GetAll/Get requests
     // against the persisted NES store catalog.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(2_008);
     session.user_id = Some(1);
@@ -998,7 +998,7 @@ async fn test_q3_store_categories_and_products() {
 #[tokio::test]
 async fn test_q3_store_offers_and_targetaudience() {
     // Exercises Quasar store.offer.api and store.targetaudience.offer.api requests.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(2_009);
     session.user_id = Some(1);
@@ -1051,7 +1051,7 @@ async fn test_q3_store_offers_and_targetaudience() {
 
 #[tokio::test]
 async fn test_q3_vendors_and_fulfillment() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_010);
@@ -1155,7 +1155,7 @@ async fn test_q3_vendors_and_fulfillment() {
 #[tokio::test]
 async fn test_q3_legal_pii_cdn_localization() {
 
-    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
     let mut session = SessionState::new(2_011);

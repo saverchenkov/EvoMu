@@ -160,7 +160,7 @@ async fn setup_bootstrapped_space_session(
     char_id: i64,
     ship_id: i64,
 ) -> (ServerContext, SystemHandle, SessionState) {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let user_id = 1_u64;
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
@@ -1110,7 +1110,7 @@ async fn live_macho_tcp_client_recovers_set_state_within_two_ticks_after_paused_
             .unwrap_or_else(|| panic!("handshake EOF at {stage}"))
     }
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind tcp test listener");
@@ -1442,7 +1442,7 @@ async fn upwell_view_outside_undock_and_detached_ship_swap_timeout_recover_on_ne
     //    then `post_rpc` times out while `is_beyonce_ballpark_rpc == false` (`Ok` reply kept).
     //    `awaiting_tick_set_state_resync` must keep `needs_awaiting_set_state_resync() == true`
     //    and deliver `SetState` on the next `Ok(tick_msg)` without any client RPC.
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
     let struct_id = 1_040_001_170_201_i64;
@@ -1844,7 +1844,7 @@ async fn login_client(
 
 #[tokio::test]
 async fn test_empty_ping_non_packet_frames_async_notifications_and_revocation() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_test_listener(Arc::clone(&ctx)).await;
 
@@ -2000,7 +2000,7 @@ async fn displaced_macho_session_does_not_steal_or_clear_replacement_notificatio
     use eve_server::router::service_runtime_state::PreTakeBallHook;
     use tokio::sync::oneshot;
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
@@ -2269,7 +2269,7 @@ async fn displaced_macho_session_does_not_steal_or_clear_replacement_notificatio
 
 #[tokio::test]
 async fn notify_rx_displaced_session_preserves_notifications_and_observer_updates_for_replacement() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
@@ -2582,7 +2582,7 @@ async fn post_auth_resolve_req_malformed_call_error_response_and_space_disconnec
         (s, client_id, ack.user_id)
     }
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) = connect_auth(addr).await;
 
@@ -2721,7 +2721,7 @@ async fn post_auth_resolve_req_malformed_call_error_response_and_space_disconnec
 
 #[tokio::test]
 async fn ballpark_ready_destiny_updates_notify_rx_and_docking_flush() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
 
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -2876,7 +2876,7 @@ async fn ballpark_ready_destiny_updates_notify_rx_and_docking_flush() {
 async fn macho_bind_error_mappings_lagged_broadcasts_and_multilogin_displacement() {
     use eve_db::{ServerClock, UpwellStructureRecord, VirtualServerClock};
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_890_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -3365,7 +3365,7 @@ fn pyrep_contains_ascii(rep: &PyRep, needle: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ballpark_update_state_docking_flush_session_change_and_disconnect_sync() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -3497,7 +3497,7 @@ async fn ballpark_update_state_docking_flush_session_change_and_disconnect_sync(
 
 #[tokio::test]
 async fn death_respawn_from_space_to_station_detaches_without_stale_destiny_1010() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -3614,7 +3614,7 @@ async fn death_respawn_from_space_to_station_detaches_without_stale_destiny_1010
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn market_max_open_orders_maps_to_v24_market_exceeded_order_count_user_error_713() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
     let char_id = 90_000_001_i64;
     let station_id = 60_003_760_i64;
@@ -3734,7 +3734,7 @@ async fn market_max_open_orders_maps_to_v24_market_exceeded_order_count_user_err
 
 #[tokio::test]
 async fn pod_ejection_handoff_in_space_emits_incremental_destiny_without_set_state_970() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -3919,7 +3919,7 @@ async fn pod_ejection_handoff_in_space_emits_incremental_destiny_without_set_sta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_auth_ping_variants_address_types_error_wrapping_and_multilogin() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) = connect_login(addr, "demo", "demo-secret").await;
 
@@ -3996,7 +3996,7 @@ async fn post_auth_ping_variants_address_types_error_wrapping_and_multilogin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_req_ping_list_corrupt_marshal_error_codes_and_revocation() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
 
     // 1. read_framed_pyrep rejects invalid frame lengths 0 and > MAX_MACHO_FRAME_LEN.
@@ -4209,7 +4209,7 @@ async fn resolve_req_ping_list_corrupt_marshal_error_codes_and_revocation() {
 async fn ship_destruction_and_rapid_pod_death_respawn_suppress_self_terminal_explosion_1039() {
     use glam::DVec3;
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -4409,7 +4409,7 @@ async fn ship_destruction_and_rapid_pod_death_respawn_suppress_self_terminal_exp
 
 #[tokio::test]
 async fn ship_eject_and_board_in_space_emit_incremental_destiny_without_set_state_992() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     let addr = spawn_listener(Arc::clone(&ctx)).await;
@@ -4561,7 +4561,7 @@ async fn ship_eject_and_board_in_space_emit_incremental_destiny_without_set_stat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slash_fetch_remote_command_list_and_unknown_cmd_return_slash_error_with_reason() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
     let char_id = 90_000_001_i64;
 
@@ -4737,7 +4737,7 @@ async fn slash_fetch_remote_command_list_and_unknown_cmd_return_slash_error_with
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_invbroker_capacity_overflow_returns_typed_user_error_with_volume_and_available() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_listener(Arc::clone(&ctx)).await;
     let char_id = 90_000_001_i64;
     let station_id = 60_003_760_i64;
@@ -4936,7 +4936,7 @@ async fn wire_invbroker_capacity_overflow_returns_typed_user_error_with_volume_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_overlapping_tr_teleports_serve_delayed_crimewatch_get_client_states_without_unmacho_error_1209_1211() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(acc) = snap.accounts.get_mut("demo") {
             acc.role = eve_machonet::service_roles::ROLE_GM_DEFAULT;
@@ -5210,6 +5210,7 @@ mod wire_and_core_sessions {
     fn fresh_ctx() -> Arc<ServerContext> {
         Arc::new(
             ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()))
+                .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
                 .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
         )
     }
@@ -5621,6 +5622,7 @@ async fn test_1386_call_rpc_raw(
 
     fn test_ctx() -> ServerContext {
         ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()))
+            .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
             .with_service_layer_bundle(eve_server_social::service_layer_bundle())
     }
 
@@ -6185,7 +6187,7 @@ async fn arch_933_t7kd_late_on_session_changed_defers_death_respawn_to_full_dock
     use eve_server::outbound_sequencer::{DestinyStream, OutFrame, SessionWireState};
 
     // Part A: In-process verification with sys_handle paused mid-RPC (between :1666 and :2439).
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_142_u32;
     let station_id = 60_003_760_i64;
@@ -6395,7 +6397,7 @@ async fn arch_933_t7kd_late_on_session_changed_defers_death_respawn_to_full_dock
     );
 
     // Part B: Live TCP handle_macho_client with concurrent DeathRespawn mid-RPC.
-    let tcp_ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let tcp_ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     tcp_ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&tcp_ctx)).await;
     let (mut s, tcp_cid, tcp_uid) = connect_and_authenticate(addr, "demo", "demo-secret").await;
@@ -6594,7 +6596,7 @@ async fn arch_933_t7kd_late_on_session_changed_defers_eject_to_pod_ship_swap_ord
         names
     }
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
@@ -6749,7 +6751,7 @@ async fn arch_933_t7kd_late_on_session_changed_defers_eject_to_pod_ship_swap_ord
 
 #[tokio::test]
 async fn re_undock_after_advance_clock_and_dock_delivers_set_state_and_subsequent_add_balls2() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(acc) = snap.accounts.get_mut("demo") {
@@ -7070,7 +7072,7 @@ async fn re_undock_after_advance_clock_and_dock_delivers_set_state_and_subsequen
 
 #[tokio::test]
 async fn select_character_isd_polaris_emits_bloodline_and_gender_session_change() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx.db
         .provision_gm_account("admin", "admin-secret", 90_000_003, "ISD Polaris");
@@ -7155,7 +7157,7 @@ async fn select_character_isd_polaris_emits_bloodline_and_gender_session_change(
 
 #[tokio::test]
 async fn select_character_restores_ceo_corprole_and_scoped_roles_over_machonet() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let corp_id = 98_100_001;
     let ceo_id = 90_000_001;
@@ -7248,7 +7250,7 @@ async fn select_character_restores_ceo_corprole_and_scoped_roles_over_machonet()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1237_safe_logoff_to_charsel_from_space_immediately_drops_tick_receiver() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let gm_char_id = 90_000_003_i64;
     let jita_id = 30_000_142_u32;
@@ -7377,7 +7379,7 @@ async fn test_1237_safe_logoff_to_charsel_from_space_immediately_drops_tick_rece
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1237_selecting_docked_character_keeps_zero_subscribers_and_hibernated() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let jita_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
@@ -7499,7 +7501,7 @@ async fn test_1237_selecting_docked_character_keeps_zero_subscribers_and_hiberna
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1237_undock_attaches_delivers_ticks_and_dock_immediately_detaches_for_hibernation() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let gm_char_id = 90_000_003_i64;
     let jita_id = 30_000_142_u32;
@@ -7624,7 +7626,7 @@ async fn test_1237_undock_attaches_delivers_ticks_and_dock_immediately_detaches_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1360_safe_logoff_returns_to_charsel_without_transport_closed_and_allows_reentry() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) =
@@ -7907,7 +7909,7 @@ async fn test_1360_safe_logoff_returns_to_charsel_without_transport_closed_and_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1386_advance_clock_rpc_delivers_safe_logoff_activated_and_unskewed_timer() {
     let base_unix = 1_800_000_000_u64;
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) =
@@ -8086,7 +8088,7 @@ async fn test_1386_advance_clock_rpc_delivers_safe_logoff_activated_and_unskewed
 
 #[tokio::test]
 async fn test_1386_safe_logoff_pre_notification_online_lock_prevents_remove_ball() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) =
@@ -8239,7 +8241,7 @@ async fn test_1386_safe_logoff_pre_notification_online_lock_prevents_remove_ball
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1386_safe_logoff_teardown_grace_serves_v24_logoff_rpcs_and_rejects_mutations() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) =
@@ -8475,7 +8477,7 @@ async fn test_1386_safe_logoff_teardown_grace_serves_v24_logoff_rpcs_and_rejects
 #[tokio::test]
 async fn test_1386_stale_and_fallback_safe_logoff_emits_transport_closed_without_stealing_notifications(
 ) {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let char_id = 90_000_001_i64;
@@ -8718,7 +8720,7 @@ async fn test_1386_stale_and_fallback_safe_logoff_emits_transport_closed_without
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1434_self_gm_advance_clock_wire_delivers_safe_logoff_without_remove_ball() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let gm_char_id = 90_000_003_i64;
     let sys_id = 30_000_142_u32;
@@ -8889,7 +8891,7 @@ async fn test_1434_self_gm_advance_clock_wire_delivers_safe_logoff_without_remov
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1434_teardown_grace_suppresses_quasar_session_change_and_preserves_cached_notice() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
     let (mut s, client_id, user_id) =
@@ -9172,7 +9174,7 @@ async fn test_1434_teardown_grace_suppresses_quasar_session_change_and_preserves
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1448_hangar_ship_undock_defers_set_state_until_macho_bind_and_release_enter_hangar() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -9393,7 +9395,7 @@ async fn test_1448_hangar_ship_undock_defers_set_state_until_macho_bind_and_rele
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1448_upwell_hangar_undock_delivers_set_state_once_without_replay_on_get_formations() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -9533,7 +9535,7 @@ async fn test_1448_upwell_hangar_undock_delivers_set_state_once_without_replay_o
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1448_upwell_view_outside_and_ship_undock_without_post_beyonce_wire() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32; // Perimeter
     let char_id = 90_000_001_i64;
@@ -9795,7 +9797,7 @@ async fn test_1448_upwell_view_outside_and_ship_undock_without_post_beyonce_wire
 async fn test_1461_bound_machonet_beyonce_calls_init_and_cooldown_resync() {
     use eve_server::outbound_sequencer::{DestinyStream, OutFrame, SessionWireState};
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_142_u32; // Jita 4-4
     let char_id = 90_000_001_i64;
@@ -9888,7 +9890,7 @@ async fn test_1461_bound_machonet_beyonce_calls_init_and_cooldown_resync() {
 
     // Direct wire check for bound ("machoNet", Some(bid), "UpdateStateRequest") after broadcast lag
     // within cooldown (< 10s): must reset UpdateStateRequest rate limit and restore Live stream.
-    let wire_ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let wire_ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     wire_ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let wire_sys = wire_ctx.systems.get_or_spawn(sys_id);
     let wire_ship_id = wire_ctx.db.with_mut_snapshot(|snap| {
@@ -10021,7 +10023,7 @@ async fn test_1461_bound_machonet_beyonce_calls_init_and_cooldown_resync() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1461_enter_hangar_callreq_client_has_released_these_objects_detaches_view_outside() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -10192,7 +10194,7 @@ async fn test_1461_enter_hangar_callreq_client_has_released_these_objects_detach
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1461_multi_pilot_view_outside_shares_structure_ticks_without_contention() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let struct_id = 1_040_001_461_201_i64;
@@ -10391,7 +10393,7 @@ async fn test_1461_multi_pilot_view_outside_shares_structure_ticks_without_conte
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1461_notify_rx_same_system_structure_evacuation_resubscribes_sys_rx() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -10519,7 +10521,7 @@ async fn test_1461_notify_rx_same_system_structure_evacuation_resubscribes_sys_r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1477_f01_quasar_ui_view_activated_fails_closed_without_auth_or_while_in_space() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -10800,7 +10802,7 @@ async fn test_1477_f02_reenter_view_outside_getformations_then_delayed_oid_befor
         }
     }
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -11020,7 +11022,7 @@ async fn test_1477_f02_reenter_view_outside_getformations_then_delayed_oid_befor
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1477_quasar_hangar_tick_detach_plex_preserve_and_reenter_view_outside_before_oid() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -11208,7 +11210,7 @@ async fn test_1477_quasar_hangar_tick_detach_plex_preserve_and_reenter_view_outs
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1477_r2_f01_displaced_session_tick_and_rpc_preserve_replacement_view_outside() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -11458,7 +11460,7 @@ async fn test_1477_r2_f01_displaced_session_tick_and_rpc_preserve_replacement_vi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1477_r3_p1_mid_rpc_quasar_hangar_defers_undock_and_preserves_new_beyonce_bound_id() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -11648,7 +11650,7 @@ async fn test_1477_r3_p1_mid_rpc_quasar_hangar_defers_undock_and_preserves_new_b
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_1477_view_outside_redock_plex_exit_to_hangar_without_oid_defers_undock_set_state() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let sys_id = 30_000_144_u32;
     let char_id = 90_000_001_i64;
@@ -11895,7 +11897,7 @@ async fn test_1477_view_outside_redock_plex_exit_to_hangar_without_oid_defers_un
 
 #[tokio::test]
 async fn test_macho_ping_rpc_errors_bound_oid_and_displacement() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
 
     let (mut s1, client_id, user_id) = connect_and_authenticate(addr, "demo", "demo-secret").await;

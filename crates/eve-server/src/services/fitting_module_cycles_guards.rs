@@ -470,7 +470,7 @@ pub(crate) fn is_weapon_group(group_id: u32) -> bool {
 /// Scope of ship cloaking evaluated by [`enforce_ship_not_cloaked_async`] and
 /// [`enforce_ship_not_cloaked_sync`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CloakGuardScope {
+pub enum CloakGuardScope {
     /// Active non-gate cloak only (module activation, online/offline).
     ActiveModuleCloak,
     /// Any active cloak including gate/jump cloak (nanite repair, POS control, moon cycle, space container/siphon inspect).
@@ -537,7 +537,7 @@ pub(crate) async fn enforce_ship_not_cloaked_async(
 
 /// Synchronous cloak-blocked guard for non-async handlers (`posMgr`, space inspect) sharing the
 /// single canonical [`cloak_blocked_rpc_error`] and DB active-cloak fallback.
-pub(crate) fn enforce_ship_not_cloaked_sync(
+pub fn enforce_ship_not_cloaked_sync(
     ctx: &ServerContext,
     sys_id: Option<u32>,
     ship_id: Option<i64>,

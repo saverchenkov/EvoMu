@@ -67,7 +67,7 @@ async fn form_fleet_with_two(ctx: &ServerContext, s1: &mut SessionState, s2: &mu
 
 #[tokio::test]
 async fn test_fleet_boss_handover_on_leave_and_disconnect() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p3: i64 = 90_000_003;
     ctx.db.provision_gm_account("pilot3", "pilot3-secret", p3, "PilotThree");
     let mut s1 = select_pilot(&ctx, 1, "demo", "demo-secret", PILOT_1).await;
@@ -110,7 +110,7 @@ async fn test_fleet_boss_handover_on_leave_and_disconnect() {
 
 #[tokio::test]
 async fn test_fleet_stored_formations_and_warp_shapes() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 11, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 12, "other", "other-secret", PILOT_2).await;
 
@@ -187,7 +187,7 @@ async fn test_fleet_stored_formations_and_warp_shapes() {
 
 #[tokio::test]
 async fn test_fleet_target_tagging_validation_lock_and_destruction() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 21, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 22, "other", "other-secret", PILOT_2).await;
 
@@ -230,7 +230,7 @@ async fn test_fleet_target_tagging_validation_lock_and_destruction() {
 
 #[tokio::test]
 async fn test_fleet_warp_member_update_state_mid_tunnel_preserves_warp_and_clears_on_landing() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut s1 = select_pilot(&ctx, 31, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 32, "other", "other-secret", PILOT_2).await;

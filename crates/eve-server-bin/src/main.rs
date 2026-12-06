@@ -40,6 +40,7 @@ const MAX_XMPP_STANZA_BYTES: usize = 64 * 1024;
 /// `CARGO_CRATE_NAME == "eve_server"`).
 const DEFAULT_TRACING_INFO_TARGETS: &[&str] = &[
     "eve_server",
+    "eve_server_economy",
     "eve_server_social",
     "eve_quasar_grpc",
     "eve_esi",
@@ -121,6 +122,7 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
             static_data.quasar_descriptors,
         )
         .map_err(|e| anyhow::anyhow!(e))?
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_esi_http_handler(Some(eve_esi::default_esi_http_handler())),
     );
@@ -1745,6 +1747,7 @@ fn test_server_context_with_sde_and_repository(
         db,
         eve_proto::quasar::QuasarDescriptorRegistry::open_default_or_empty(),
     )
+    .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
     .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
@@ -2083,7 +2086,7 @@ mod tests {
         let directive = default_tracing_env_filter_directive();
         assert_eq!(
             directive,
-            "eve_server=info,eve_server_social=info,eve_quasar_grpc=info,eve_esi=info,eve_destiny=info"
+            "eve_server=info,eve_server_economy=info,eve_server_social=info,eve_quasar_grpc=info,eve_esi=info,eve_destiny=info"
         );
         let filter = tracing_subscriber::EnvFilter::try_new(&directive)
             .expect("default tracing EnvFilter directive must parse cleanly");
@@ -2096,6 +2099,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("bin_target_visible");
             tracing::info!(target: "eve_server::startup", "server_target_visible");
+            tracing::info!(target: "eve_server_economy::services::market_contracts", "economy_target_visible");
             tracing::info!(target: "eve_server_social::services::fleet_social", "social_target_visible");
             tracing::info!(target: "eve_quasar_grpc::quasar_grpc", "quasar_grpc_target_visible");
             tracing::info!(target: "eve_esi::esi", "esi_target_visible");
@@ -2106,6 +2110,7 @@ mod tests {
         let rendered = ring.snapshot_recent(16);
         assert!(rendered.iter().any(|m| m.contains("bin_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("server_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("economy_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("social_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("quasar_grpc_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("esi_target_visible")));

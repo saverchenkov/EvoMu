@@ -2016,7 +2016,7 @@ pub fn register_career_goal_handlers(
 }
 
 /// Converts [`IskCents`] to rounded whole ISK for whole-ISK career goals (`bounties`, `market`).
-pub(crate) fn isk_cents_to_whole_isk(cents: IskCents) -> u64 {
+pub fn isk_cents_to_whole_isk(cents: IskCents) -> u64 {
     if cents.0 <= 0 {
         0
     } else {
@@ -2059,7 +2059,7 @@ pub fn record_career_sub_kind(
 }
 
 /// Dispatches `market` (`spend_isk` / `earn_isk`) and `research` (`buy_blueprint`) career goals for a market fill.
-pub(crate) fn record_market_fill_career_goals(
+pub fn record_market_fill_career_goals(
     ctx: &crate::router::ServerContext,
     buyer_id: i64,
     seller_id: i64,
@@ -2120,7 +2120,7 @@ pub(crate) fn record_lp_career_event_gateway(
 }
 
 /// Dispatches `loyalty_points` (`earn_lp` / `spend_lp`) career progression for `char_id`.
-pub(crate) fn record_lp_career_event(
+pub fn record_lp_career_event(
     ctx: &crate::router::ServerContext,
     char_id: i64,
     is_spend: bool,

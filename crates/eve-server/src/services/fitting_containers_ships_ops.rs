@@ -18,7 +18,7 @@ pub(crate) fn map_kv_err(err: String) -> BridgeRpcError {
 }
 
 #[inline]
-pub(crate) fn container_password_snap(
+pub fn container_password_snap(
     snap: &eve_db::WorldStateSnapshot,
     container_id: i64,
     which: i64,
@@ -29,7 +29,7 @@ pub(crate) fn container_password_snap(
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn set_container_password_snap(
+pub fn set_container_password_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     container_id: i64,
     which: i64,
@@ -70,8 +70,10 @@ pub(crate) fn set_container_config_snap(
 }
 
 #[allow(unused_imports)]
+pub use crate::router::binding::binding_helpers::is_container_unlocked_snap;
+#[allow(unused_imports)]
 pub(crate) use crate::router::binding::binding_helpers::{
-    edge_distance_in_space_snap, is_container_unlocked_snap, ship_access_config_snap,
+    edge_distance_in_space_snap, ship_access_config_snap,
 };
 
 pub(crate) fn set_container_unlocked_snap(
@@ -101,7 +103,7 @@ pub(crate) fn clear_container_unlocks_snap(
         .clear_entity(target_id)
 }
 
-pub(crate) fn set_alsc_item_locked_snap(
+pub fn set_alsc_item_locked_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     item_id: i64,
     locked: bool,

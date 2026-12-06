@@ -178,7 +178,7 @@ async fn test_dungeon_and_space_notifications() {
         "notify:OnEssReserveBankInventoryFull",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ship_a = 700_801_i64;
     let ship_b = 700_802_i64;
     let mut sess_a = setup_pilot_in_space(&ctx, PILOT_A, ship_a, 587, SYS_JITA, false).await;
@@ -395,7 +395,7 @@ async fn test_cluster_account_notifications() {
         "notify:OnFlaggedListsChange",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess_a = setup_pilot_in_space(&ctx, PILOT_A, 700_901, 587, SYS_JITA, false).await;
     let mut sess_b = setup_pilot_in_space(&ctx, PILOT_B, 700_902, 587, SYS_PERIMETER, false).await;
     let _ = drain_all(&ctx, &mut sess_a, PILOT_A);
@@ -564,7 +564,7 @@ async fn test_cluster_rpcs_and_market_event() {
         "notify:OnClientEvent_MarketItemReceived",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess_player = setup_pilot_in_space(&ctx, PILOT_A, 700_903, 587, SYS_JITA, false).await;
     let mut sess_gm = setup_pilot_in_space(&ctx, PILOT_B, 700_904, 587, SYS_PERIMETER, true).await;
 
@@ -651,7 +651,7 @@ async fn test_cluster_rpcs_and_market_event() {
 async fn test_on_bean_prime_wire_delivery_strict() {
     use eve_testkit::client_harness::{ClientWireFrameKind, ContractValidationMode};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

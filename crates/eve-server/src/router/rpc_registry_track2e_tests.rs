@@ -13,12 +13,7 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         ("services/client_login.rs", 28usize),
         ("services/inventory_bound.rs", 7),
         ("services/pve_special_sites.rs", 8),
-        ("services/industry_pi.rs", 4),
-        ("services/industry_job_queries.rs", 5),
-        ("services/industry_jobs.rs", 1),
-        ("services/industry_jobs_lifecycle.rs", 3),
         ("services/fitting_conduit_jump.rs", 10),
-        ("services/wallet_services_ext.rs", 17),
         ("services/fitting_mining_lasers.rs", 9),
         ("services/fitting_scanners_superweapons.rs", 12),
         ("services/agents_missions_rpc.rs", 21),
@@ -44,12 +39,12 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         );
         track_2e_total += expected_len;
     }
-    assert_eq!(track_2e_total, 185);
+    assert_eq!(track_2e_total, 155);
 
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert!(COMPILED_RPC_MODULES.len() >= 84);
-    assert!(registry.all_entries().len() >= 1110);
+    assert!(COMPILED_RPC_MODULES.len() >= 65);
+    assert!(registry.all_entries().len() >= 930);
 
     let unique_pairs: BTreeSet<(&str, &str)> = registry
         .all_entries()
@@ -61,14 +56,10 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
     for (svc, method) in [
         ("operationsManager", "can_character_play_the_tutorial"),
         ("map", "GetAllRoamingWeatherSystems"),
-        ("industryManager", "InstallJob"),
-        ("industryManager", "CancelJob"),
-        ("industryManager", "CompleteManyJobs"),
         ("invbroker", "GetAllItems"),
         ("invbroker", "List"),
         ("trademgr", "InitiateTrade"),
         ("i2", "IsPrimed"), // rpc-lint: allow server-registered internal bound inventory dispatch endpoint
-        ("planetMgr", "GetPlanetInfo"),
         ("agentMgr", "GetMyEpicArcStatus"),
         ("sovMgr", "SetSovHubFuelAccessGroup"),
         ("fwWarzoneSolarsystem", "GetAllWarzones"),
@@ -88,7 +79,6 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         ("keeper", "Bind"),
         ("scanMgr", "ConeScan"),
         ("scanMgr", "RequestScans"),
-        ("account", "GiveCashFromCorpAccount"),
         ("miningScanMgr", "perform_scan"),
     ] {
         assert!(
@@ -172,21 +162,7 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
         .await
         .is_ok());
 
-    let give_cash_res = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "account",
-            None,
-            "GiveCashFromCorpAccount",
-            &[PyRep::Integer(1), PyRep::Integer(90_000_002), PyRep::Real(1.0)],
-            &kw,
-            None,
-        )
-        .await;
-    if let Err(err) = give_cash_res {
-        assert_ne!(err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-    }
-
+    // Economy routes (`account.GiveCashFromCorpAccount`, etc.) live in `eve-server-economy`.
     // Scanning fallbacks and registry routes (`scanMgr.GetSignatures`) preserve routing.
     assert!(ctx
         .dispatch_rpc(&mut sess, "scanMgr", None, "GetSignatures", &[], &kw, None)
@@ -235,12 +211,10 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
 
     // Unregistered methods on newly migrated Track 2E services fail with UnimplementedRPC.
     for (svc, method) in [
-        ("planetMgr", "UnregisteredPlanetMethod"), // rpc-lint: allow negative dispatch test fixture
         ("sovMgr", "UnregisteredSovMethod"), // rpc-lint: allow negative dispatch test fixture
         ("fwWarzoneSolarsystem", "UnregisteredFwWarzoneMethod"), // rpc-lint: allow negative dispatch test fixture
         ("superWeaponMgr", "UnregisteredSuperWeaponMethod"), // rpc-lint: allow negative dispatch test fixture
         ("solarsystemInterferenceMgr", "UnregisteredInterferenceMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("industryMonitor", "UnregisteredIndustryMonitorMethod"), // rpc-lint: allow negative dispatch test fixture
         ("fleetProxy", "UnregisteredFleetProxyMethod"), // rpc-lint: allow negative dispatch test fixture
         ("corporationSvc", "UnregisteredCorpSvcMethod"), // rpc-lint: allow negative dispatch test fixture
     ] {

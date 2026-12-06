@@ -56,7 +56,7 @@ async fn test_alliance_and_war_notifications() {
         "notify:OnAllianceRelationshipChanged",
         "notify:OnWarChanged",
     ]);
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     fund_pilot(&ctx, P1, 5_000_000_000);
     fund_pilot(&ctx, P2, 5_000_000_000);
@@ -295,7 +295,7 @@ async fn test_alliance_and_war_notifications() {
 
 #[tokio::test]
 async fn test_corp_registry_governance_structures_contacts_and_reinforce() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut s1 = select(&ctx, 1201, "demo", "demo-secret", P1).await;
     let mut _s2 = select(&ctx, 1202, "other", "other-secret", P2).await;

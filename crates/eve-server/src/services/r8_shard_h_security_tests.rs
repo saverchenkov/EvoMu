@@ -4,15 +4,13 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::serverops_cluster::{bill_note_id, CorpBillRecord};
-use crate::world_seeder::{load_market_order_meta, save_market_order_meta, MarketOrderMeta};
+use eve_db::{
+    corp_roles, CharacterRecord, CorporationRecord, FleetRecord, InventoryFlag,
+    InventoryItemRecord, IskCents, TrainedSkillRecord, UpwellStructureRecord,
+};
 
 const JITA_STATION_ID: i64 = 60_003_760;
 const THE_FORGE_REGION_ID: u32 = 10_000_002;
-use eve_db::{
-    corp_roles, CharacterRecord, CorporationRecord, FleetRecord, InventoryFlag,
-    InventoryItemRecord, IskCents, MarketOrderRecord, TrainedSkillRecord, UpwellStructureRecord,
-};
 use eve_destiny::{CombatState, MovementMode};
 use eve_machonet::{service_roles::ROLE_PLAYER, SessionState};
 use eve_proto::PyRep;
@@ -70,17 +68,6 @@ fn mk_item(
     }
 }
 
-fn sell_entry(item_id: i64, type_id: u32, qty: i64) -> PyRep {
-    PyRep::Dict(vec![
-        (PyRep::String("itemID".into()), PyRep::Integer(item_id)),
-        (PyRep::String("typeID".into()), PyRep::Integer(i64::from(type_id))),
-        (PyRep::String("quantity".into()), PyRep::Integer(qty)),
-        (PyRep::String("price".into()), PyRep::Real(100.0)),
-        (PyRep::String("stationID".into()), PyRep::Integer(JITA_STATION_ID)),
-        (PyRep::String("duration".into()), PyRep::Integer(90)),
-    ])
-}
-
 #[tokio::test]
 async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
     let ctx = test_ctx();
@@ -90,8 +77,7 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
     let mut sess = docked_jita_session(char_id, corp_id);
     let kw = HashMap::new();
 
-    let now_unix = ctx.now_unix();
-    let bill_id = ctx.db.with_mut_snapshot(|snap| {
+    ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.corporation_id = corp_id;
             ch.station_id = Some(JITA_STATION_ID);
@@ -116,145 +102,10 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
                 | corp_roles::ROLE_DELIVERIES_HANGAR_TAKE,
         );
         snap.corporations.insert(corp_id, corp);
-        snap.items.insert(980_101, mk_item(980_101, 34, corp_id, JITA_STATION_ID, InventoryFlag::Deliveries, 50));
         snap.items.insert(980_102, mk_item(980_102, 587, corp_id, JITA_STATION_ID, InventoryFlag::ShipHangar, 1));
-        snap.market_orders.insert(
-            980_201,
-            MarketOrderRecord {
-                order_id: 980_201,
-                owner_id: corp_id,
-                station_id: JITA_STATION_ID,
-                region_id: THE_FORGE_REGION_ID,
-                type_id: 34,
-                is_bid: true,
-                price: IskCents::from_isk(50),
-                vol_entered: 10,
-                vol_remaining: 10,
-                min_volume: 1,
-                is_npc: false,
-                escrow: IskCents::from_isk(500),
-            },
-        );
-        save_market_order_meta(
-            snap,
-            980_201,
-            MarketOrderMeta {
-                range: -1,
-                duration: 90,
-                issue_unix: now_unix,
-                order_state: None,
-                account_key: Some(1001),
-                final_vol_remaining: None,
-                closed_unix: None,
-            },
-        );
-        snap.next_entity_id += 1;
-        let id = snap.next_entity_id;
-        let rec = CorpBillRecord {
-            bill_id: id,
-            bill_type_id: 2,
-            debtor_id: corp_id,
-            creditor_id: 1_000_035,
-            amount_cents: IskCents::from_isk(10_000).0,
-            due_unix: now_unix + 86_400,
-            interest: 0.0,
-            external_id: 0,
-            external_id2: 0,
-            paid: false,
-            paid_by_division: None,
-        };
-        let nid = bill_note_id(id);
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -71,
-                item_id: id,
-                label: format!("bill:{id}"),
-                note: serde_json::to_string(&rec).expect("serialize CorpBillRecord"),
-                timestamp_unix: now_unix,
-            },
-        );
-        id
     });
 
-    // 1. ROLE_JUNIOR_ACCOUNTANT must be denied across all corporate spend & market RPCs.
-    let buy_args = [
-        PyRep::Integer(JITA_STATION_ID),
-        PyRep::Integer(34),
-        PyRep::Real(50.0),
-        PyRep::Integer(10),
-        PyRep::Integer(-1),
-        PyRep::Integer(1),
-        PyRep::Integer(90),
-        PyRep::Bool(true), // useCorp = true (arg index 7)
-        PyRep::Integer(1001),
-    ];
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "marketProxy", None, "PlaceBuyOrder", &buy_args, &kw, None)
-            .await
-            .expect_err("JuniorAccountant cannot place corp buy order")
-            .code,
-        "CrpAccessDenied"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "marketProxy",
-            None,
-            "PlaceMultiSellOrder",
-            &[PyRep::List(vec![sell_entry(980_101, 34, 10)]), PyRep::Bool(true), PyRep::Integer(90), PyRep::Real(0.0), PyRep::Integer(1001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("JuniorAccountant cannot place corp sell order")
-        .code,
-        "CrpAccessDenied"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "marketProxy",
-            None,
-            "ModifyCharOrder",
-            &[PyRep::Integer(980_201), PyRep::Real(55.0), PyRep::Integer(10), PyRep::Real(50.0), PyRep::Integer(10), PyRep::Integer(90), PyRep::Integer(1001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("JuniorAccountant cannot modify corp order")
-        .code,
-        "CorpRoleRequired"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "marketProxy", None, "CancelCharOrder", &[PyRep::Integer(980_201)], &kw, None)
-            .await
-            .expect_err("JuniorAccountant cannot cancel corp order")
-            .code,
-        "CrpAccessDenied"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
-            .await
-            .expect_err("JuniorAccountant cannot pay corp bill")
-            .code,
-        "CorpRoleRequired"
-    );
-    let autopay_args = [PyRep::Dict(vec![(
-        PyRep::Integer(corp_id),
-        PyRep::Dict(vec![
-            (PyRep::Integer(2), PyRep::Bool(true)),
-            (PyRep::String("divisionID".into()), PyRep::Integer(1001)),
-        ]),
-    )])];
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "billMgr", None, "SendAutomaticPaySettings", &autopay_args, &kw, None)
-            .await
-            .expect_err("JuniorAccountant cannot update corp autopay")
-            .code,
-        "CorpRoleRequired"
-    );
+    // 1. ROLE_JUNIOR_ACCOUNTANT must be denied corp ship insurance.
     assert_eq!(
         ctx.dispatch_rpc(
             &mut sess,
@@ -271,49 +122,13 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
         "CorpRoleDenied"
     );
 
-    // 2. ROLE_TRADER + division 1001 take role succeeds on corp market orders for 1001, fails on bill payment.
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
-            char_id,
-            corp_roles::ROLE_TRADER
-                | corp_roles::ROLE_ACCOUNT_CAN_TAKE[1]
-                | corp_roles::ROLE_DELIVERIES_HANGAR_TAKE,
-        );
-    });
-    assert!(
-        ctx.dispatch_rpc(&mut sess, "marketProxy", None, "PlaceBuyOrder", &buy_args, &kw, None)
-            .await
-            .is_ok(),
-        "Trader with division 1001 take role must be able to place corp buy order on 1001"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
-            .await
-            .expect_err("Trader without Accountant cannot pay corp bill")
-            .code,
-        "CorpRoleRequired"
-    );
-
-    // 3. ROLE_ACCOUNTANT + division 1001 take role succeeds on bill payment & ship insurance, while wrong division (1002) fails.
+    // 2. ROLE_ACCOUNTANT + division 1001 take role succeeds on ship insurance, while wrong division (1000) fails.
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
             char_id,
             corp_roles::ROLE_ACCOUNTANT | corp_roles::ROLE_ACCOUNT_CAN_TAKE[1],
         );
     });
-    assert_eq!(
-        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1002)], &kw, None)
-            .await
-            .expect_err("Accountant missing division 1002 take role must be denied")
-            .code,
-        "CorpRoleRequired"
-    );
-    assert!(
-        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
-            .await
-            .is_ok()
-    );
-    // Session's active corp_account_key is 1000 while Accountant only holds division 1001 take role -> denied on 1000, allowed when switched to 1001.
     assert_eq!(
         ctx.dispatch_rpc(
             &mut sess,
@@ -343,82 +158,6 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
         .await
         .is_ok()
     );
-}
-
-#[tokio::test]
-async fn issue_489_place_multi_sell_order_restricts_corp_flags_and_hangar_take_roles() {
-    let ctx = test_ctx();
-    let char_id = 90_000_001_i64;
-    let ceo_id = 95_500_098_i64;
-    let corp_id = 98_500_490_i64;
-    let mut sess = docked_jita_session(char_id, corp_id);
-    let kw = HashMap::new();
-
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.corporation_id = corp_id;
-            ch.station_id = Some(JITA_STATION_ID);
-        }
-        let mut corp = { let mut __corp = CorporationRecord::default();
-            __corp.corporation_id = corp_id;
-            __corp.name = "FlagAuditCorp".into();
-            __corp.ticker = "F489".into();
-            __corp.ceo_id = ceo_id;
-            __corp.members = HashSet::from([char_id, ceo_id]);
-            __corp.set_division_balance(1, IskCents::from_isk(100_000_000));
-            __corp };
-        // Trader with CorpSAG1 take only — missing CorpSAG2 take and Deliveries take.
-        corp.member_roles.insert(
-            char_id,
-            corp_roles::ROLE_TRADER
-                | corp_roles::ROLE_ACCOUNT_CAN_TAKE[0]
-                | corp_roles::ROLE_HANGAR_CAN_TAKE[0],
-        );
-        snap.corporations.insert(corp_id, corp);
-        snap.items.insert(981_001, mk_item(981_001, 34, corp_id, JITA_STATION_ID, InventoryFlag::Impounded, 100));
-        snap.items.insert(981_002, mk_item(981_002, 34, corp_id, JITA_STATION_ID, InventoryFlag::Locked, 100));
-        snap.items.insert(981_003, mk_item(981_003, 60, corp_id, JITA_STATION_ID, InventoryFlag::Deliveries, 100));
-        snap.items.insert(981_004, mk_item(981_004, 34, corp_id, JITA_STATION_ID, InventoryFlag::CorpSAG2, 100));
-        snap.items.insert(981_005, mk_item(981_005, 34, corp_id, JITA_STATION_ID, InventoryFlag::Deliveries, 100));
-        snap.items.insert(981_006, mk_item(981_006, 34, corp_id, JITA_STATION_ID, InventoryFlag::CorpSAG1, 100));
-    });
-
-    // Impounded (145), Locked (63), Asset Safety (type 60), unpermitted CorpSAG2, and unpermitted Deliveries must all fail.
-    for bad_item in [981_001_i64, 981_002, 981_003, 981_004, 981_005] {
-        let res = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "marketProxy",
-                None,
-                "PlaceMultiSellOrder",
-                &[PyRep::List(vec![sell_entry(bad_item, if bad_item == 981_003 { 60 } else { 34 }, 10)]), PyRep::Bool(true), PyRep::Integer(90), PyRep::Real(0.0), PyRep::Integer(1000)],
-                &kw,
-                None,
-            )
-            .await;
-        let created_any = ctx.db.with_snapshot(|s| !s.market_orders.is_empty());
-        assert!(
-            !created_any || res.is_err(),
-            "item {bad_item} must not be sellable by unauthorized member"
-        );
-    }
-
-    // Permitted CorpSAG1 succeeds immediately.
-    let ok = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "marketProxy",
-            None,
-            "PlaceMultiSellOrder",
-            &[PyRep::List(vec![sell_entry(981_006, 34, 15)]), PyRep::Bool(true), PyRep::Integer(90), PyRep::Real(0.0), PyRep::Integer(1000)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("permitted CorpSAG1 item must sell");
-    let oid = ok.dict_get("orderID").and_then(PyRep::as_i64).unwrap();
-    let (ord_rec, snap_clone) = ctx.db.with_snapshot(|s| (s.market_orders[&oid].clone(), s.clone()));
-    assert_eq!(load_market_order_meta(&snap_clone, &ord_rec, 0).account_key, Some(1000));
 }
 
 #[tokio::test]

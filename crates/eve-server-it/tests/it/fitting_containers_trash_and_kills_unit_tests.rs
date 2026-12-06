@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 fn make_ctx() -> ServerContext {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
     let sde = Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())));
-    ServerContext::with_sde_and_repository(sde, Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};

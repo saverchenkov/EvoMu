@@ -69,7 +69,7 @@ async fn spawn_ship(ctx: &ServerContext, sys_id: u32, char_id: i64, ship_id: i64
 }
 
 async fn setup_pilot_session() -> (ServerContext, SessionState, i64, i64) {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.advance_secs(4_200);
     let mut sess = SessionState::new(30_199);

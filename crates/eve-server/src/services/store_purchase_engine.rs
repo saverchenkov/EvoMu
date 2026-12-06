@@ -16,11 +16,11 @@ use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, GoogleAny};
 use eve_proto::PyRep;
 use std::collections::{BTreeMap, HashMap};
 
-pub(crate) const MAX_STORE_PURCHASE_IDEMPOTENCY_PER_USER: usize = 64;
-pub(crate) const MAX_STORE_PURCHASE_IDEMPOTENCY_ENTRIES: usize = 4_096;
+pub const MAX_STORE_PURCHASE_IDEMPOTENCY_PER_USER: usize = 64;
+pub const MAX_STORE_PURCHASE_IDEMPOTENCY_ENTRIES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StorePurchaseChannel {
+pub enum StorePurchaseChannel {
     PlexVaultQuasar,
     PaymentTokenQuasar,
     FastCheckout,
@@ -39,7 +39,7 @@ impl StorePurchaseChannel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoreTxDescriptionMode {
+pub enum StoreTxDescriptionMode {
     NesOfferNameUpper,
     NesOfferNameLower,
     FastCheckoutFixed,
@@ -56,7 +56,7 @@ impl StoreTxDescriptionMode {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum StorePurchasePaymentSpec {
+pub enum StorePurchasePaymentSpec {
     PlexVault {
         allow_free_when_zero: bool,
     },
@@ -71,7 +71,7 @@ pub(crate) enum StorePurchasePaymentSpec {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StorePurchaseInput<'a> {
+pub struct StorePurchaseInput<'a> {
     pub channel: StorePurchaseChannel,
     pub buyer_user_id: u64,
     pub active_char_id: Option<i64>,
@@ -88,7 +88,7 @@ pub(crate) struct StorePurchaseInput<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StorePurchaseOutcome {
+pub struct StorePurchaseOutcome {
     pub tx_id: u64,
     pub buyer_user_id: u64,
     pub plex_spent: i64,
@@ -106,7 +106,7 @@ pub(crate) struct StorePurchaseOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum StorePurchaseError {
+pub enum StorePurchaseError {
     OfferNotFound(String),
     InvalidOffer(String),
     InvalidQuantity(String),
@@ -134,7 +134,7 @@ impl eve_db::FromWalError for StorePurchaseError {
     }
 }
 
-pub(crate) fn store_purchase_error_to_quasar(err: StorePurchaseError) -> (u32, String) {
+pub fn store_purchase_error_to_quasar(err: StorePurchaseError) -> (u32, String) {
     match err {
         StorePurchaseError::OfferNotFound(m)
         | StorePurchaseError::GiftRecipientNotFound(m)
@@ -161,9 +161,9 @@ pub(crate) fn store_purchase_error_to_quasar(err: StorePurchaseError) -> (u32, S
     }
 }
 
-pub(crate) use crate::quasar_gateway::encode_idempotency_bytes_hex;
+pub use crate::quasar_gateway::encode_idempotency_bytes_hex;
 
-pub(crate) fn extract_quasar_store_idempotency_key(
+pub fn extract_quasar_store_idempotency_key(
     dyn_msg: &DynamicQuasarMessage,
 ) -> Option<String> {
     fn visit(msg: &DynamicQuasarMessage, depth: u8) -> Option<String> {
@@ -191,7 +191,7 @@ pub(crate) fn extract_quasar_store_idempotency_key(
     visit(dyn_msg, 0)
 }
 
-pub(crate) fn extract_rpc_idempotency_key(kwargs: &HashMap<String, PyRep>) -> Option<String> {
+pub fn extract_rpc_idempotency_key(kwargs: &HashMap<String, PyRep>) -> Option<String> {
     kwargs
         .get("idempotency_key")
         .or_else(|| kwargs.get("idempotencyKey"))
@@ -202,7 +202,7 @@ pub(crate) fn extract_rpc_idempotency_key(kwargs: &HashMap<String, PyRep>) -> Op
         })
 }
 
-pub(crate) fn parse_quasar_positive_u64_id(val: &DynamicValue) -> Option<u64> {
+pub fn parse_quasar_positive_u64_id(val: &DynamicValue) -> Option<u64> {
     match val {
         DynamicValue::String(s) => s.trim_start_matches("VEVC-").parse::<u64>().ok(),
         DynamicValue::Uint32(u) => Some(u64::from(*u)),
@@ -214,7 +214,7 @@ pub(crate) fn parse_quasar_positive_u64_id(val: &DynamicValue) -> Option<u64> {
     .filter(|&id| id > 0)
 }
 
-pub(crate) fn parse_quasar_positive_u32_checked(val: &DynamicValue) -> Option<u32> {
+pub fn parse_quasar_positive_u32_checked(val: &DynamicValue) -> Option<u32> {
     match val {
         DynamicValue::Uint32(u) => Some(*u),
         DynamicValue::Uint64(u) => u32::try_from(*u).ok(),
@@ -225,7 +225,7 @@ pub(crate) fn parse_quasar_positive_u32_checked(val: &DynamicValue) -> Option<u3
     .filter(|&v| v > 0)
 }
 
-pub(crate) fn ensure_quasar_wire_u32_quantity(
+pub fn ensure_quasar_wire_u32_quantity(
     raw_bytes: &[u8],
     nested_in_order: bool,
 ) -> Result<(), String> {
@@ -268,7 +268,7 @@ pub(crate) fn ensure_quasar_wire_u32_quantity(
     Ok(())
 }
 
-pub(crate) fn parse_quasar_clamped_token_quantity(
+pub fn parse_quasar_clamped_token_quantity(
     dyn_msg: &DynamicQuasarMessage,
     raw_qty: Option<u64>,
 ) -> Result<u32, String> {
@@ -300,7 +300,7 @@ pub(crate) fn parse_quasar_clamped_token_quantity(
     Ok(1)
 }
 
-pub(crate) fn store_offer_has_deliverable_fulfillment(
+pub fn store_offer_has_deliverable_fulfillment(
     offer: &StoreOffer,
     catalog: &StoreCatalog,
     offer_tags: &[String],
@@ -317,7 +317,7 @@ pub(crate) fn store_offer_has_deliverable_fulfillment(
     })
 }
 
-pub(crate) fn validate_store_char_ownership(
+pub fn validate_store_char_ownership(
     snap: &WorldStateSnapshot,
     buyer_user_id: u64,
     char_id: i64,
@@ -333,7 +333,7 @@ pub(crate) fn validate_store_char_ownership(
     }
 }
 
-pub(crate) fn resolve_eligible_omega_weekly_free_sp_grant(
+pub fn resolve_eligible_omega_weekly_free_sp_grant(
     snap: &WorldStateSnapshot,
     user_id: u64,
     char_id: i64,
@@ -398,7 +398,7 @@ struct ResolvedStorePayment {
     create_omega_schedule: bool,
 }
 
-pub(crate) fn default_free_plex_pack_offers() -> Vec<eve_db::FastCheckoutOfferRecord> {
+pub fn default_free_plex_pack_offers() -> Vec<eve_db::FastCheckoutOfferRecord> {
     vec![
         eve_db::FastCheckoutOfferRecord {
             offer_id: 1,
@@ -1130,7 +1130,7 @@ fn commit_store_purchase_in_snapshot(
 
 /// Validates and atomically executes any store purchase (`PurchaseRequest`, `TokenRequest`,
 /// `FastCheckoutService.BuyOffer`, or `storeManager.buy_offer`) inside a mutable snapshot.
-pub(crate) fn purchase_store_offer_in_snapshot(
+pub fn purchase_store_offer_in_snapshot(
     snap: &mut WorldStateSnapshot,
     input: &StorePurchaseInput<'_>,
 ) -> Result<StorePurchaseOutcome, StorePurchaseError> {
@@ -1167,7 +1167,7 @@ fn raw_and_map_store_idempotency_key(input: &StorePurchaseInput<'_>) -> Option<(
     })
 }
 
-pub(crate) fn insert_bounded_store_purchase_idempotency(
+pub fn insert_bounded_store_purchase_idempotency(
     map: &mut BTreeMap<String, CommittedStorePurchaseRecord>,
     map_key: String,
     record: CommittedStorePurchaseRecord,
@@ -1211,7 +1211,7 @@ pub(crate) fn insert_bounded_store_purchase_idempotency(
 
 /// Validates committed idempotency replay/conflict first, falling back to live offer
 /// availability and character ownership before external password verification.
-pub(crate) fn validate_store_purchase_offer_in_snapshot(
+pub fn validate_store_purchase_offer_in_snapshot(
     snap: &WorldStateSnapshot,
     input: &StorePurchaseInput<'_>,
 ) -> Result<(), StorePurchaseError> {
@@ -1227,7 +1227,7 @@ pub(crate) fn validate_store_purchase_offer_in_snapshot(
 /// Evaluates `storeManager.can_purchase_offer` using the same live snapshot validation
 /// as `purchase_store_offer_in_snapshot`, returning `Ok(false)` when PLEX or delivery station
 /// is lacking while propagating invalid/ineligible offer or quantity errors.
-pub(crate) fn can_purchase_store_offer_in_snapshot(
+pub fn can_purchase_store_offer_in_snapshot(
     snap: &WorldStateSnapshot,
     input: &StorePurchaseInput<'_>,
 ) -> Result<bool, StorePurchaseError> {

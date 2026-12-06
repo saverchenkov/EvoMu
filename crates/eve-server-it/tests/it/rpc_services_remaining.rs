@@ -163,7 +163,7 @@ async fn contract_proxy_notifications_bulk_delete_and_dockable_items() {
         "rpc:contractProxy.GetItemsInDockableLocation",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 95_100_001i64;
     let other_id = 95_100_002i64;
@@ -259,7 +259,7 @@ async fn repair_svc_quotes_station_structure_and_fuel_jettison() {
         "rpc:structure.JettisonStructureFuel",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 95_200_001i64;
     let corp_id = 98_200_001i64;
@@ -427,7 +427,7 @@ async fn search_i2_jump_clone_reset_warp_vector_and_dev_indices() {
         "rpc:devIndexManager.GetDevelopmentIndicesForSystem",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 95_300_001i64;
     let corp_id = 98_300_001i64;
@@ -585,7 +585,7 @@ async fn test_alert_stat_logger_queue_and_tunneling_rpcs() {
         "rpc:tcpRawProxyService.GetESPTunnelingAddressByNodeID",
         ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -914,7 +914,7 @@ async fn test_session_mgr_user_svc_and_db2_rpcs() {
         "rpc:DB2.CallProc",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -1255,7 +1255,7 @@ fn root_dir() -> PathBuf {
 // parity: plan:P-2, plan:P-3, plan:P-4
 async fn test_systematic_rpc_catalog_dispatch_and_wire_formatting() {
     // parity: rpc:charUnboundMgr.GetCharacterInfo, rpc:charUnboundMgr.SelectCharacterID, rpc:corpRegistry.AddCorporation, rpc:account.GetWalletDivisionsInfo, rpc:marketProxy.GetCharOrders, rpc:marketProxy.GetOrders, rpc:slash.SlashCmd, rpc:stationSvc.GetStation
-    let ctx = eve_server::router::TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = eve_server::router::TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
 
@@ -1667,7 +1667,7 @@ async fn test_systematic_rpc_catalog_dispatch_and_wire_formatting() {
 // parity: plan:P-5
 async fn test_z2_systematic_notification_emission_pipelines_and_scope_multicast() {
     // parity: rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
 
@@ -2076,7 +2076,7 @@ fn mk_structure(structure_id: i64, type_id: u32, owner_corp_id: i64) -> UpwellSt
 async fn test_rpc_sweep_group1a_bookmarks() {
     // parity: rpc:beyonce.BookmarkLocation, rpc:beyonce.BookmarkScanResult
     eve_testkit::attest(&["rpc:beyonce.BookmarkLocation", "rpc:beyonce.BookmarkScanResult"]);
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = login_select(&ctx, 8101, "demo", "demo-secret", P1).await;
 
@@ -2253,7 +2253,7 @@ async fn test_rpc_sweep_group1a_bookmarks() {
 async fn test_rpc_sweep_group1b_stack() {
     // parity: rpc:contractProxy.SplitStack
     eve_testkit::attest(&["rpc:contractProxy.SplitStack"]);
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = login_select(&ctx, 8111, "demo", "demo-secret", P1).await;
     let mut s2 = login_select(&ctx, 8112, "other", "other-secret", P2).await;
@@ -2306,7 +2306,7 @@ async fn test_rpc_sweep_group2_beyonce_commands() {
         "rpc:beyonce.CmdTurboDock",
     ]);
 
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = login_select(&ctx, 8102, "demo", "demo-secret", P1).await;
     let mut s2 = login_select(&ctx, 8122, "other", "other-secret", P2).await;
@@ -2408,7 +2408,7 @@ async fn test_rpc_sweep_group3_contract_proxy_methods() {
     ]);
 
     let repo = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = login_select(&ctx, 8103, "demo", "demo-secret", P1).await;
 
@@ -2664,7 +2664,7 @@ async fn test_rpc_solid_charmgr_settings_persistence() {
         "rpc:charMgr.SaveCharacterSetting",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001i64;
     let mut sess = setup_pilot(&ctx, 41_101, char_id).await;
 
@@ -2801,7 +2801,7 @@ async fn test_rpc_solid_charmgr_settings_persistence() {
 
 #[tokio::test]
 async fn test_collect_my_page_info_dynamic_contracts_and_no_jita_dummy() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 41_201, 90_000_001).await;
     let mut s2 = setup_pilot_creds(&ctx, 41_202, "other", "other-secret", 90_000_002).await;
     s1.role |= eve_machonet::service_roles::ROLE_GMH;

@@ -97,7 +97,7 @@ async fn test_entropic_activation_and_cycle_do_not_partially_mutate_and_deplete_
     // parity: feat:modules.turret-precursor
     eve_testkit::attest(&["feat:modules.turret-precursor"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (char_id, ship_id, sys_id) = (90_000_001, 100_000_001, 30_000_142);
     let mut sess = setup_pilot(&ctx, 7301, char_id, ship_id, 47269, sys_id, DVec3::ZERO).await; // Damavik
@@ -200,7 +200,7 @@ async fn test_proving_grounds_weapon_kill_concludes_match_and_gates_exit() {
     // parity: rpc:pvpFilamentMgr.AbyssalPVPEndGateActivation
     eve_testkit::attest(&["rpc:pvpFilamentMgr.AbyssalPVPEndGateActivation"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (p1, p2) = (90_000_001, 90_000_002);
     let (ship1, ship2) = (100_000_101, 100_000_102);
@@ -278,7 +278,7 @@ async fn test_proving_grounds_weapon_kill_concludes_match_and_gates_exit() {
 #[tokio::test]
 async fn test_proving_grounds_result_not_recorded_for_kills_outside_arena() {
     // Regression for P1-PG-RESULT-OUTSIDE-ARENA (no parity tag: guards the kill-pipeline hook only)
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (p1, p2, sys) = (90_000_001, 90_000_002, 30_000_142);
     let (ship1, ship2) = (100_000_201, 100_000_202);
@@ -341,7 +341,7 @@ async fn test_entropic_spool_cycle_kill_executes_canonical_death_pipeline() {
     // parity: feat:modules.turret-precursor
     eve_testkit::attest(&["feat:modules.turret-precursor"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (p1, p2) = (90_000_101, 90_000_102);
     let (ship1, ship2) = (100_000_301, 100_000_302);

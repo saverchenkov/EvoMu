@@ -147,7 +147,7 @@ fn auth_ctx_for(
 
 #[tokio::test]
 async fn macho_disconnect_and_server_disconnect_session_evict_gateway_subscribers_and_stream_receivers() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let macho_listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind macho"));
@@ -301,7 +301,7 @@ async fn macho_disconnect_and_server_disconnect_session_evict_gateway_subscriber
 
 #[tokio::test]
 async fn active_quasar_grpc_streams_enforce_ban_suspension_kick_token_revocation_and_gm_role_demotion() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let vclock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(Arc::clone(&vclock) as Arc<dyn ServerClock>);
     let now_u = ctx.now_unix();
@@ -969,7 +969,7 @@ async fn active_quasar_grpc_streams_enforce_ban_suspension_kick_token_revocation
 
 #[tokio::test]
 async fn quasar_grpc_enforces_bounded_http2_settings_concurrency_cap_and_subscriber_drop_cleanup() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     // 1. Raw HTTP/2 wire inspection: verify bounded SETTINGS and connection WINDOW_UPDATE.

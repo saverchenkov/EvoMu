@@ -18,7 +18,7 @@ use crate::router::notify_registry::{
 use crate::router::slash_registry::{
     unknown_slash_error, SlashBoxFuture, SlashInvocation,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 use crate::router::slash_registry::parse_slash_invocation;
 use crate::router::{NotificationTarget, ServerContext};
 use eve_db::{UserFastCheckoutState, WorldRepository, WorldStateSnapshot};
@@ -157,7 +157,7 @@ pub fn load_job_cost_meta(
 /// Returns `true` when `char_id` is an active member of player corporation `target_corp_id`
 /// in `snap` and holds CEO status or any role bit in `required_roles` from authoritative DB state.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn has_corp_monitor_access_in_snap(
+pub fn has_corp_monitor_access_in_snap(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     session: Option<&SessionState>,
@@ -239,7 +239,7 @@ fn resolve_industry_facility_solar_system(
     None
 }
 
-pub(crate) fn emit_industry_job(
+pub fn emit_industry_job(
     ctx: &ServerContext,
     char_id: i64,
     owner_id: i64,
@@ -2183,7 +2183,7 @@ pub(crate) fn dispatch_cleartimers_slash(
 }
 
 /// Legacy test shim delegating directly to Batch 3 registry command handlers (`#1193`).
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 pub fn handle_batch3_gm_slash_cmd(
     ctx: &ServerContext,
     caller_cid: i64,

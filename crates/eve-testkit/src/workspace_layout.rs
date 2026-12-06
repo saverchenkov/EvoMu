@@ -584,6 +584,7 @@ mod tests {
                 "eve-quasar-grpc",
                 "eve-server",
                 "eve-server-bin",
+                "eve-server-economy",
                 "eve-server-social",
             ]
         );
@@ -591,7 +592,8 @@ mod tests {
         assert_eq!(servers[1].src_dir, root.join("crates/eve-quasar-grpc/src"));
         assert_eq!(servers[2].src_dir, root.join("crates/eve-server/src"));
         assert_eq!(servers[3].src_dir, root.join("crates/eve-server-bin/src"));
-        assert_eq!(servers[4].src_dir, root.join("crates/eve-server-social/src"));
+        assert_eq!(servers[4].src_dir, root.join("crates/eve-server-economy/src"));
+        assert_eq!(servers[5].src_dir, root.join("crates/eve-server-social/src"));
 
         let it_dir = resolve_it_tests_dir(&root).expect("resolve live IT dir");
         assert_eq!(it_dir, root.join("crates/eve-server-it/tests/it"));

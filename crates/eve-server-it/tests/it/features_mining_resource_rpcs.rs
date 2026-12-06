@@ -14,7 +14,7 @@ const JITA_STATION: i64 = 60_003_760;
 
 #[tokio::test]
 async fn test_b22_mining_goals_and_market_e2e() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 55_101, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 55_102, "other", "other-secret", PILOT_2).await;
 
@@ -272,7 +272,7 @@ async fn test_b22_mining_goals_and_market_e2e() {
 
 #[tokio::test]
 async fn test_b22_mining_excavator_npc_hauler_and_belt_ores() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 55_103, "demo", "demo-secret", PILOT_1).await;
 
     // 1. Test canonical belt ore distribution across security bands & empire regions

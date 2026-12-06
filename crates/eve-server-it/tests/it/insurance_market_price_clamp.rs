@@ -13,7 +13,7 @@ use eve_server::formulas::{
     compute_ship_insurance_reference_value, ADJUSTED_PRICE_DAILY_BAND, INSURANCE_REF_MAX_MULT,
 };
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::industry_rigs::collect_live_market_adjusted_prices_with_sde;
+use eve_server_economy::services::industry_pi::industry_rigs::collect_live_market_adjusted_prices_with_sde;
 use eve_server::services::station_structure::npc_station_offers_service;
 use eve_testkit::client_harness::ClientErrorResponse;
 use std::collections::{BTreeMap, HashMap};
@@ -215,7 +215,7 @@ async fn execute_one_unit_self_trade(
 
 #[tokio::test]
 async fn test_insurance_rejects_one_unit_and_ten_region_same_day_mineral_self_trades() {
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     ctx.db

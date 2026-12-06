@@ -74,7 +74,7 @@ fn extract_id(rep: &PyRep) -> i64 {
 #[tokio::test]
 async fn test_palatine_keepstar_cluster_uniqueness() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 1, OWNER, "Palatine Corp", "PALA").await;
     let null_sys = ctx.sde.solar_systems.values()
@@ -106,7 +106,7 @@ async fn test_palatine_keepstar_cluster_uniqueness() {
 
 #[tokio::test]
 async fn test_quantum_core_gate_and_anchoring_onlining_phases() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 2, OWNER, "Core Gate Corp", "CORE").await;
 
@@ -244,7 +244,7 @@ async fn test_quantum_core_gate_and_anchoring_onlining_phases() {
 
 #[tokio::test]
 async fn test_fitting_state_locks_and_pochven_anchoring() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 3, OWNER, "Fit Lock Corp", "FLCK").await;
 
@@ -386,7 +386,7 @@ async fn test_fitting_state_locks_and_pochven_anchoring() {
 
 #[tokio::test]
 async fn test_reinforce_hour_hack_reveal_and_ewar_immunity() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 4, OWNER, "Hack Owner Corp", "HACK").await;
     let st_id = extract_id(&anchor_upwell(&ctx, &mut sess, 35832, "Astrahus Hack").await.expect("Anchor"));
@@ -603,7 +603,7 @@ fn test_reinforce_durations_and_exit_time_rules() {
     assert_eq!(jittered_late / 86_400, late_exit / 86_400, "jitter must never roll exit to next UTC day");
 
     // In-flow transitions: Large structure (Fortizar 35833) in Low-sec with online service module
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let lowsec_sys = ctx.sde.solar_systems.values().find(|s| s.security_status > 0.0 && s.security_status < 0.45).map(|s| s.solar_system_id).expect("lowsec");
     let fort_prof = life::structure_profile(&ctx, 35833).expect("Fortizar profile");
@@ -683,7 +683,7 @@ fn test_repair_timer_pause_threshold_and_vulnerability_window() {
     assert_eq!(life::REPAIR_SHIELD_ARMOR_SECS, 900);
     assert_eq!(life::REPAIR_HULL_SECS, 1_800);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let profile = life::structure_profile(&ctx, 35832).expect("Astrahus profile");
     let now = ctx.now_unix();
@@ -754,7 +754,7 @@ fn test_repair_timer_pause_threshold_and_vulnerability_window() {
 
 #[tokio::test]
 async fn test_tether_eligibility_restrictions_and_docking_lock() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 6, OWNER, "Tether Corp", "TETH").await;
     let ship = sess.ship_id.expect("ship");
@@ -867,7 +867,7 @@ async fn test_tether_eligibility_restrictions_and_docking_lock() {
 #[tokio::test]
 async fn test_asset_safety_fulcrum_and_reprocessing_rigs() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = pilot_in_space(&ctx, 8, OWNER, "Asset Fulcrum Corp", "ASFC").await;
 

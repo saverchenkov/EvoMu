@@ -1,5 +1,5 @@
 use eve_server::router::ServerContext;
-use eve_server::services::lp_store::CONCORD_CORP_ID;
+use eve_server_economy::services::lp_store::CONCORD_CORP_ID;
 use eve_server::services::mission_fixture::{self, MissionFixture};
 use eve_server::services::pve_expeditions::{
     advance_expedition_step, create_escalation_expedition, get_my_escalating_path_details_rowset,
@@ -210,7 +210,7 @@ async fn call_keeper_gate(
 async fn test_anomic_burner_gate_ship_group_and_mass_restrictions() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(50_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock);
     let char_id = 92_000_001i64;
     let mission_id = 40_001u32;
@@ -269,7 +269,7 @@ async fn test_anomic_burner_gate_ship_group_and_mass_restrictions() {
 async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(60_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock);
     let char_id = 92_000_002i64;
     let station_id = 60_003_760i64;
@@ -362,7 +362,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     sess.station_id = Some(station_id);
     sess.ship_id = Some(ship_id);
 
-    let err_missing = eve_server::services::lp_store::handle(
+    let err_missing = eve_server_economy::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -374,7 +374,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     .unwrap_err();
     assert_eq!(err_missing.code, "MissingRequiredItems");
 
-    let ok_take = eve_server::services::lp_store::handle(
+    let ok_take = eve_server_economy::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -392,7 +392,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
         assert!(snap.items.contains_key(&6_001));
     });
 
-    let empire_ex = eve_server::services::lp_store::handle(
+    let empire_ex = eve_server_economy::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -405,7 +405,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     assert_eq!(empire_ex.dict_get("convertedLP").and_then(|v| v.as_i64()), Some(80));
     assert_eq!(empire_ex.dict_get("remainingConcordLP").and_then(|v| v.as_i64()), Some(100));
 
-    let ore_ex = eve_server::services::lp_store::handle(
+    let ore_ex = eve_server_economy::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -423,7 +423,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
 async fn test_escalation_expedition_progression_and_expiry_pruning() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(80_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     let char_id = 92_000_003i64;
     let sys_id = 30_000_142u32;

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 fn new_sqlite_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }
@@ -944,7 +944,7 @@ use std::collections::HashMap;
 fn new_sqlite_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }
@@ -1588,7 +1588,7 @@ use std::collections::HashMap;
 fn new_sqlite_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }
@@ -2062,7 +2062,7 @@ use std::collections::HashMap;
 fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_testkit::TestSde::with_canonical_seed());
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 async fn call_service(
@@ -2341,7 +2341,7 @@ async fn test_ships_frigate_escape_bay_blockade_runner_scan_and_board_skill_clon
 #[tokio::test]
 async fn test_ships_cyno_beacon_jump_fatigue_and_titan_portal_bridge() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     let cyno_char = 90_000_001;
     let titan_char = 90_000_002;
@@ -2549,7 +2549,7 @@ fn new_ctx() -> ServerContext {
         let sk = snap.skills.get(&C2).cloned().unwrap_or_default();
         snap.skills.insert(C3, sk);
     });
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

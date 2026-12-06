@@ -694,7 +694,7 @@ async fn dispatch_rpc_rate_limits_tight_loop_without_starving_other_sessions() {
     let mut rate_limited = 0usize;
     for _ in 0..total_calls {
         match ctx
-            .dispatch_rpc(&mut attacker, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut attacker, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
         {
             Ok(_) => allowed += 1,
@@ -715,7 +715,7 @@ async fn dispatch_rpc_rate_limits_tight_loop_without_starving_other_sessions() {
 
     // Bystander session remains unaffected and unthrottled.
     assert!(ctx
-        .dispatch_rpc(&mut bystander, "account", None, "GetCashBalance", &[], &kw, None)
+        .dispatch_rpc(&mut bystander, "charFittingMgr", None, "GetFittings", &[], &kw, None)
         .await
         .is_ok());
 }
@@ -736,7 +736,7 @@ async fn dispatch_rpc_gm_soak_exemption_requires_gm_mode_and_gm_role() {
     let mut saw_rate_limit = false;
     for _ in 0..loop_calls {
         if let Err(err) = ctx
-            .dispatch_rpc(&mut gm_no_flag, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut gm_no_flag, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
         {
             assert_eq!(err.code, "RateLimited");
@@ -749,14 +749,14 @@ async fn dispatch_rpc_gm_soak_exemption_requires_gm_mode_and_gm_role() {
     // With `--gm` active, GM soak sessions bypass throttling while regular players do not.
     ctx.set_gm_ops_enabled(true);
     for i in 0..(loop_calls + 100) {
-        ctx.dispatch_rpc(&mut gm_with_flag, "account", None, "GetCashBalance", &[], &kw, None)
+        ctx.dispatch_rpc(&mut gm_with_flag, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
             .unwrap_or_else(|e| panic!("--gm soak call {i} unexpectedly failed: {e:?}"));
     }
     let mut player_limited = false;
     for _ in 0..loop_calls {
         if let Err(err) = ctx
-            .dispatch_rpc(&mut normal_player, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut normal_player, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
         {
             assert_eq!(err.code, "RateLimited");

@@ -137,7 +137,7 @@ pub fn publish_plex_balance_changed_notice(
 /// Atomically deducts `quantity` PLEX from `char_id`'s PLEX Vault and appends a `plex_tx_logs`
 /// entry, returning `(user_id, tx_id, -quantity, balance_after)` on success or `None` on
 /// non-positive quantity or insufficient vault balance.
-pub(crate) fn deduct_plex_vault_and_log(
+pub fn deduct_plex_vault_and_log(
     snap: &mut WorldStateSnapshot,
     char_id: i64,
     quantity: i64,
@@ -1063,9 +1063,9 @@ pub(crate) fn deliver_store_hangar_items_in_snapshot(
     Ok(granted)
 }
 
-pub(crate) use super::store_purchase_engine::*;
+pub use super::store_purchase_engine::*;
 
-pub(crate) fn emit_store_purchase_notices(
+pub fn emit_store_purchase_notices(
     pending_notices: &Arc<RwLock<Vec<(NoticeScope, GoogleAny)>>>,
     outcome: &StorePurchaseOutcome,
     emit_balance_notice: bool,

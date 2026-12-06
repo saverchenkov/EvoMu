@@ -42,7 +42,7 @@ pub(crate) fn issue_token_with_scopes(ctx: &ServerContext, character_id: i64, sc
 #[tokio::test]
 async fn test_ch1_skill_training_queue_engine() {
     // parity: rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(919);
@@ -392,7 +392,7 @@ async fn test_ch1_skill_training_queue_engine() {
 #[tokio::test]
 async fn test_ch2_character_creation_and_starter_assets() {
     // parity: rpc:charUnboundMgr.CreateCharacterWithDoll
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(920);
 
@@ -492,7 +492,7 @@ async fn test_ch2_character_creation_and_starter_assets() {
 #[tokio::test]
 async fn test_ch3_jump_clones_implants_and_pod_death() {
     // parity: rpc:charUnboundMgr.SelectCharacterID, rpc:jumpCloneSvc.CloneJump, rpc:jumpCloneSvc.InstallCloneInStation
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(921);
@@ -700,7 +700,7 @@ use std::sync::Arc;
 #[tokio::test]
 async fn test_ch4_slash_gm_commands() {
     // parity: rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(922);
 
@@ -871,7 +871,7 @@ async fn test_ch5_neural_attribute_remap_and_cooldown() {
         "feat:attributes.neural-remap",
         "feat:attributes.bonus-remap",
     ]);
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(923);

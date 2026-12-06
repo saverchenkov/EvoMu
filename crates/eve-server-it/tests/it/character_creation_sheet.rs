@@ -34,7 +34,7 @@ fn single_rowset_map<'a>(rep: &'a PyRep, context: &str) -> HashMap<&'a str, &'a 
 async fn test_ch3_character_creation_and_starter_assets() {
     // parity: feat:character.list-characters, feat:character.select-character, feat:character.create-character, feat:character.starter-skills, feat:character.school-corp, feat:character.random-name, feat:character.name-validation, rpc:charUnboundMgr.CreateCharacterWithDoll, rpc:charUnboundMgr.GetCharacterInfo, rpc:charUnboundMgr.GetValidRandomName, rpc:charUnboundMgr.SelectCharacterID, rpc:charUnboundMgr.ValidateNameEx, rpc:invbroker.SetLabel
     eve_testkit::attest(&["feat:character.list-characters", "feat:character.select-character", "feat:character.create-character", "feat:character.starter-skills", "feat:character.school-corp", "feat:character.random-name", "feat:character.name-validation"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(933);
@@ -494,7 +494,7 @@ use std::collections::HashMap;
 async fn test_ch4_character_sheet_biography_and_notes() {
     // parity: feat:character.show-info-public, feat:character.biography, feat:character.employment-history, feat:character.owner-notes, feat:character.character-sheet, rpc:charMgr.AddOwnerNote, rpc:charMgr.EditOwnerNote, rpc:charMgr.GetCharacterDescription, rpc:charMgr.GetOwnerNote, rpc:charMgr.GetOwnerNoteLabels, rpc:charMgr.GetPrivateInfo, rpc:charMgr.GetPublicInfo3, rpc:charMgr.RemoveOwnerNote, rpc:charMgr.SetCharacterDescription, rpc:charUnboundMgr.SelectCharacterID, rpc:corporationSvc.GetEmployementRecordAndCharacterTransfers
     eve_testkit::attest(&["feat:character.show-info-public", "feat:character.biography", "feat:character.employment-history", "feat:character.owner-notes", "feat:character.character-sheet"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(934);
@@ -1010,7 +1010,7 @@ use std::collections::HashMap;
 async fn test_s4_jump_clones_implants_and_cooldown() {
     // parity: plan:S-4, feat:clones.jump-clone-install, feat:clones.jump-clone-jump, feat:clones.jump-clone-destroy, rpc:charUnboundMgr.SelectCharacterID, rpc:jumpCloneSvc.CloneJump, rpc:jumpCloneSvc.DestroyInstalledClone, rpc:jumpCloneSvc.GetPriceForClone, rpc:jumpCloneSvc.InstallCloneInStation, rpc:jumpCloneSvc.InstallCloneInStructure
     eve_testkit::attest(&["plan:S-4", "feat:clones.jump-clone-install", "feat:clones.jump-clone-jump", "feat:clones.jump-clone-destroy"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(937);

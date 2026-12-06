@@ -581,7 +581,7 @@ async fn rpc_rate_budget_default_enabled_and_test_disable_toggle() {
     let mut saw_rate_limited = false;
     for _ in 0..(burst + 150) {
         if let Err(err) = ctx_a
-            .dispatch_rpc(&mut sess_a, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut sess_a, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
         {
             assert_eq!(err.code, "RateLimited");
@@ -595,7 +595,7 @@ async fn rpc_rate_budget_default_enabled_and_test_disable_toggle() {
     let mut saw_rate_limited_b = false;
     for _ in 0..(burst + 150) {
         if let Err(err) = ctx_b
-            .dispatch_rpc(&mut sess_b, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut sess_b, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
         {
             assert_eq!(err.code, "RateLimited");
@@ -642,7 +642,7 @@ async fn rpc_rate_budget_default_enabled_and_test_disable_toggle() {
     let mut sess_unlim = make_sess(&ctx_unlim, 9_504);
     for _ in 0..(burst + 50) {
         ctx_unlim
-            .dispatch_rpc(&mut sess_unlim, "account", None, "GetCashBalance", &[], &kw, None)
+            .dispatch_rpc(&mut sess_unlim, "charFittingMgr", None, "GetFittings", &[], &kw, None)
             .await
             .expect("Unlimited TestContext must allow dispatch_rpc beyond burst");
     }
@@ -654,7 +654,7 @@ async fn rpc_rate_budget_default_enabled_and_test_disable_toggle() {
     assert!(upgraded.try_consume_rpc_token_at(sid_unit, t0, false));
     assert_eq!(upgraded.rpc_rate_bucket_count(), 0);
     upgraded
-        .dispatch_rpc(&mut sess_unlim, "account", None, "GetCashBalance", &[], &kw, None)
+        .dispatch_rpc(&mut sess_unlim, "charFittingMgr", None, "GetFittings", &[], &kw, None)
         .await
         .expect("upgraded Weak ServerContext must preserve Unlimited rate policy");
 

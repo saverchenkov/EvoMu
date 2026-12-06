@@ -108,7 +108,7 @@ async fn test_phase_4_dg6_ammo_loading_and_weapon_grouping() {
         "rpc:dogmaIM.MergeModuleGroups",
         "rpc:dogmaIM.DestroyWeaponBank",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4004);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -503,7 +503,7 @@ async fn test_dg4_siege_triage_bastion_industrial_core_phenomena_and_zpme() {
         "feat:modules.phenomena-generator",
         "feat:modules.zero-point-mass-entangler",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4203);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -993,7 +993,7 @@ async fn test_dg6_heat_rack_thermodynamics_nanite_repair_and_crystal_volatility(
         "notify:OnMultiModuleRepairStarted",
         "notify:OnRepairDone",
     ]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4204);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -1470,7 +1470,7 @@ async fn test_dg6_heat_rack_thermodynamics_nanite_repair_and_crystal_volatility(
 
 #[tokio::test]
 async fn combat_weapons_overload_and_preoverloaded_activate_emit_on_heat_added() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4205);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

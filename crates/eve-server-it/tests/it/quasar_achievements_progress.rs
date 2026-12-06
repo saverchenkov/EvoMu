@@ -173,7 +173,7 @@ async fn test_parity_quasar_achievement_remediation_suite() {
     assert!(has_msg(cdn_fd, "GetLatestResponse"));
 
     // 2. Setup server context, sessions, and notice subscriber
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let cid = 90_000_825u32;
     let mut admin_sess = build_sess(&ctx, 60_901, cid, 98_000_001, true);

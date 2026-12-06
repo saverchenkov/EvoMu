@@ -96,7 +96,7 @@ async fn undock_to_system(ctx: &ServerContext, sess: &mut SessionState, char_id:
 // parity: feat:serverops.node-balancing, feat:serverops.time-dilation
 #[tokio::test]
 async fn test_serverops_node_balancing_and_time_dilation_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const JITA: u32 = 30_000_142;
@@ -288,7 +288,7 @@ async fn test_serverops_node_balancing_and_time_dilation_live() {
 // parity: feat:structures.anchor-restrictions
 #[tokio::test]
 async fn test_structures_anchor_restrictions_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const JITA: u32 = 30_000_142;
@@ -412,7 +412,7 @@ async fn test_structures_anchor_restrictions_live() {
 // parity: feat:structures.repairshop-service-quotes-and-restoration
 #[tokio::test]
 async fn test_structures_repairshop_quotes_and_restoration_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const PERIMETER: u32 = 30_000_144;

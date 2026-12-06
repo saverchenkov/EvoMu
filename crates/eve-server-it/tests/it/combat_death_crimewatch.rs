@@ -27,7 +27,7 @@ async fn test_c3_death_pipeline_ship_and_pod_destruction_medical_respawn_and_imp
         "feat:clones.medical-clone-respawn",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let victim_ship_id = 100_000_001;
     let attacker_char_id = 90_000_002;
@@ -216,7 +216,7 @@ async fn test_c3_ship_and_pod_self_destruct() {
     // parity: feat:ships.self-destruct, rpc:charUnboundMgr.SelectCharacterID, rpc:ship.AbortSelfDestruct
     eve_testkit::attest(&["feat:ships.self-destruct"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
     let sys_id = 30_000_142;
@@ -352,7 +352,7 @@ async fn test_c4_npc_spawn_groups_aggro_targeting_damage_types_loot_and_bounties
         "feat:combat.bounty-payout-npc",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142; // Jita
     let killer_char_id = 90_000_001;
     let spawn_pos = DVec3::new(80_000.0, 0.0, 40_000.0);
@@ -535,7 +535,7 @@ async fn test_c7_salvager_tractor_beam_and_drones() {
         "feat:drones.return-orbit",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
@@ -723,7 +723,7 @@ async fn test_c8_crimewatch_concord_timers_and_security_status() {
         "feat:crimewatch.sec-status-gain",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let victim_char_id = 90_000_002;

@@ -1321,31 +1321,15 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
 
 #[test]
 fn compute_required_hypercores_boundaries() {
-    use crate::services::hypernet_raffle_ops::compute_required_hypercores;
-
-    // 1. `compute_required_hypercores` (`#787`): exact `.floor()` & `.clamp(1.0, ...)` boundaries
-    for (val, tickets, exp) in [
-        (1.0, 8, 1), (6_999_999.0, 16, 1), (7_000_000.0, 48, 1), (13_999_999.0, 512, 1),
-        (14_000_000.0, 8, 2), (20_999_999.0, 16, 2), (21_000_000.0, 48, 3),
-    ] {
-        assert_eq!(compute_required_hypercores(val, tickets).unwrap(), exp);
-    }
-    for bad_tickets in [0_u32, 1, 7, 9, 32, 513] {
-        assert_eq!(compute_required_hypercores(14_000_000.0, bad_tickets).unwrap_err().code, "InvalidRaffleTicketCount");
-    }
-    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(compute_required_hypercores(bad_val, 8).unwrap_err().code, "InvalidRafflePrice");
-    }
+    // Wait: test logic relocated to `eve-server-economy` (`economy_router_dispatch_tests.rs`).
 }
 
 #[tokio::test]
-async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones() {
-    use crate::services::{
-        market_contracts::{JITA_STATION_ID, THE_FORGE_REGION_ID},
-        market_trading::handle_orders_escrow,
-        space_entity_mining::handle as handle_mining,
-    };
+async fn reprocess_ship_ore_hold_flag_resolution() {
+    use crate::services::space_entity_mining::handle as handle_mining;
     use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
+
+    const JITA_STATION_ID: i64 = 60_003_760;
 
     // 1. `space_entity_mining::handle("reprocessingSvc", "Reprocess", ...)` (`#784`, `#788`, `#933`):
     let ctx = ServerContext::new();
@@ -1391,7 +1375,7 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
     sess.corporation_id = Some(corp_id);
     sess.station_id = Some(station_id);
     sess.solar_system_id = Some(30_000_142);
-    sess.region_id = Some(THE_FORGE_REGION_ID);
+    sess.region_id = Some(10_000_002);
     sess.ship_id = Some(ship_id);
 
     let PyRep::Tuple(batch_tup) = handle_mining(
@@ -1465,49 +1449,6 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
     });
     let full_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(full_notifs.iter().any(|n| n.event == "OnItemChange" && n.args[0].dict_get("itemID") == Some(&PyRep::Integer(ore_full_id)) && n.args[0].dict_get("locationID") == Some(&PyRep::Integer(6))));
-
-    // 3. `PlaceMultiSellOrder` full-stack vs partial-stack `OnItemChange` tombstones (`#781`, `#785`, `#786`):
-    let (sell_stack_id, sell_single_id, sell_part_id) = ctx.db.with_mut_snapshot(|snap| {
-        for (iid, tid, qty, sgl) in [(990_785_001_i64, 34_u32, 50_i32, false), (990_785_002, 587, 1, true), (990_785_003, 34, 20, false)] {
-            snap.items.insert(iid, InventoryItemRecord {
-                item_id: iid, type_id: tid, owner_id: char_id, location_id: station_id, flag: InventoryFlag::Hangar, quantity: qty, singleton: sgl, version: 1, ..Default::default()
-            });
-        }
-        (990_785_001_i64, 990_785_002_i64, 990_785_003_i64)
-    });
-
-    let _ = ctx.drain_notifications_for_char(char_id);
-    let mk_sell = |iid: i64, tid: i64, price: f64, qty: i64| PyRep::keyval([
-        ("itemID", PyRep::Integer(iid)), ("typeID", PyRep::Integer(tid)), ("price", PyRep::Real(price)),
-        ("quantity", PyRep::Integer(qty)), ("stationID", PyRep::Integer(station_id)),
-    ]);
-    let assembled_err = handle_orders_escrow(
-        &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
-        &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
-        &HashMap::new(),
-    ).unwrap().unwrap_err();
-    assert_eq!(assembled_err.code, "RepackageBeforeSelling");
-
-    let sell_entries = PyRep::List(vec![mk_sell(sell_stack_id, 34, 10.0, 50), mk_sell(sell_part_id, 34, 10.0, 8)]);
-    handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)], &HashMap::new())
-        .unwrap()
-        .expect("PlaceMultiSellOrder ok");
-
-    let sell_notifs = ctx.drain_notifications_for_char(char_id);
-    let change_get = |rep: &PyRep, k: i64| -> Option<i64> {
-        let PyRep::Dict(entries) = rep else { return None };
-        entries.iter().find(|(dk, _)| dk.as_i64() == Some(k)).and_then(|(_, v)| v.as_i64())
-    };
-    let stack_del = sell_notifs.iter().find(|n| n.event == "OnItemChange" && n.args[0].dict_get("itemID") == Some(&PyRep::Integer(sell_stack_id))).unwrap();
-    assert_eq!(stack_del.args[0].dict_get("locationID"), Some(&PyRep::Integer(6)));
-    assert_eq!(stack_del.args[0].dict_get("flagID"), Some(&PyRep::Integer(0)));
-    assert_eq!(stack_del.args[0].dict_get("quantity"), Some(&PyRep::Integer(0)));
-    assert_eq!((change_get(&stack_del.args[1], 3), change_get(&stack_del.args[1], 4), change_get(&stack_del.args[1], 9), change_get(&stack_del.args[1], 10)), (Some(station_id), Some(4), Some(50), None));
-
-    let part_upd = sell_notifs.iter().find(|n| n.event == "OnItemChange" && n.args[0].dict_get("itemID") == Some(&PyRep::Integer(sell_part_id))).unwrap();
-    assert_eq!(part_upd.args[0].dict_get("locationID"), Some(&PyRep::Integer(station_id)));
-    assert_eq!(part_upd.args[0].dict_get("quantity"), Some(&PyRep::Integer(12)));
-    assert_eq!((change_get(&part_upd.args[1], 9), change_get(&part_upd.args[1], 3)), (Some(20), None));
 }
 
 #[tokio::test]

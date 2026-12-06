@@ -55,7 +55,7 @@ fn get_str<'a>(rep: &'a PyRep, key: &str) -> Option<&'a str> {
 #[tokio::test]
 async fn test_fleet_object_hierarchy_creation_and_state() {
     // parity: rpc:fleetObjectHandler.CreateFleet, rpc:fleetObjectHandler.Init, rpc:fleetObjectHandler.GetFleetID, rpc:fleetObjectHandler.GetInitState, rpc:fleetObjectHandler.CreateWing, rpc:fleetObjectHandler.CreateSquad
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1001, "demo", "demo-secret", PILOT1).await;
@@ -237,7 +237,7 @@ async fn test_fleet_object_hierarchy_creation_and_state() {
 #[tokio::test]
 async fn test_fleet_object_hierarchy_renaming_and_teardown() {
     // parity: rpc:fleetObjectHandler.ChangeWingName, rpc:fleetObjectHandler.ChangeSquadName, rpc:fleetObjectHandler.GetWings, rpc:fleetObjectHandler.DeleteSquad, rpc:fleetObjectHandler.DeleteWing, rpc:fleetObjectHandler.DisbandFleet
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1011, "demo", "demo-secret", PILOT1).await;
@@ -378,7 +378,7 @@ async fn test_fleet_object_hierarchy_renaming_and_teardown() {
 #[tokio::test]
 async fn test_fleet_object_membership_invites_and_roster() {
     // parity: rpc:fleetObjectHandler.AcceptInvite, rpc:fleetObjectHandler.RejectInvite, rpc:fleetObjectHandler.GetJoinRequests, rpc:fleetObjectHandler.RejectJoinRequest, rpc:fleetObjectHandler.KickMember, rpc:fleetObjectHandler.LeaveFleet
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1021, "demo", "demo-secret", PILOT1).await;
@@ -622,7 +622,7 @@ async fn test_fleet_object_membership_invites_and_roster() {
 
 #[tokio::test]
 async fn test_create_fleet_returns_bound_moniker_for_live_machonet_client() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1003, "demo", "demo-secret", PILOT1).await;

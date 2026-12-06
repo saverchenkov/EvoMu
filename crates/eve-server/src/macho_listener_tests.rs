@@ -1459,7 +1459,7 @@ async fn test_1542_docked_wire_drain_and_post_rpc_never_wake_cold_system() {
     };
     let account_dest = MachoAddress::Node {
         node_id: MACHO_PROXY_NODE_ID,
-        service: Some("account".into()),
+        service: Some("charFittingMgr".into()),
         call_id: 0,
     };
     let kw = HashMap::new();
@@ -1504,17 +1504,17 @@ async fn test_1542_docked_wire_drain_and_post_rpc_never_wake_cold_system() {
             &mut wire_refs,
             &req_source,
             &account_dest,
-            "account",
+            "charFittingMgr",
             None,
-            "GetCashBalance",
-            &[PyRep::Integer(0)],
+            "GetFittings",
+            &[],
             &kw,
         )
         .await
     };
     assert!(
         struct_cash_out.rpc_result.is_ok(),
-        "structure-docked GetCashBalance must succeed: {:?}",
+        "structure-docked GetFittings must succeed: {:?}",
         struct_cash_out.rpc_result
     );
     assert!(
@@ -1685,7 +1685,7 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
     };
     let account_dest = MachoAddress::Node {
         node_id: MACHO_PROXY_NODE_ID,
-        service: Some("account".into()),
+        service: Some("charFittingMgr".into()),
         call_id: 0,
     };
     let kw = HashMap::new();
@@ -1703,10 +1703,10 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
             &mut wire_refs,
             &req_source,
             &account_dest,
-            "account",
+            "charFittingMgr",
             None,
-            "GetCashBalance",
-            &[PyRep::Integer(0)],
+            "GetFittings",
+            &[],
             &kw,
         )
         .await

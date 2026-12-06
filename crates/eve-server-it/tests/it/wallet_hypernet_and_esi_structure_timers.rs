@@ -60,7 +60,7 @@ async fn login_and_select(ctx: &ServerContext, session_id: u64, char_id: i64) ->
 
 #[tokio::test]
 async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let p1 = 90_000_001_i64;
@@ -144,13 +144,13 @@ async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
     assert_eq!(wrapped_count.code, "InvalidRaffleTicketCount");
 
     // 2. Verify HyperCore requirement scaling with total price (V24 node-count invariant)
-    let cores_8 = eve_server::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 8)
+    let cores_8 = eve_server_economy::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 8)
         .expect("compute_required_hypercores 8");
-    let cores_16 = eve_server::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 16)
+    let cores_16 = eve_server_economy::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 16)
         .expect("compute_required_hypercores 16");
-    let cores_48 = eve_server::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 48)
+    let cores_48 = eve_server_economy::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 48)
         .expect("compute_required_hypercores 48");
-    let cores_512 = eve_server::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 512)
+    let cores_512 = eve_server_economy::services::hypernet_raffle_ops::compute_required_hypercores(100_000_000.0, 512)
         .expect("compute_required_hypercores 512");
     assert_eq!(cores_8, 14);
     assert_eq!(cores_16, 14);
@@ -206,7 +206,7 @@ async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
     ctx.advance_virtual_clock(259_201);
 
     // 6. Expire unsold raffle: ticket buyer refunded, item returned to creator, HyperCores remain consumed
-    let swept = eve_server::services::hypernet_raffle_ops::sweep_expired_raffles(&ctx);
+    let swept = eve_server_economy::services::hypernet_raffle_ops::sweep_expired_raffles(&ctx);
     assert_eq!(swept, 1);
 
     let p2_bal_after_expiry = ctx.db.with_snapshot(|s| s.characters[&p2].balance);
@@ -227,7 +227,7 @@ async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
 // parity: feat:wallet.item-trader
 async fn test_item_trader_atomic_exchange_per_recipe() {
     eve_testkit::attest(&["feat:wallet.item-trader"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -380,7 +380,7 @@ async fn test_item_trader_atomic_exchange_per_recipe() {
 
 #[tokio::test]
 async fn test_esi_corporation_structures_timers_and_online_services() {
-    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let corp_id = 98_700_001_i64;
@@ -490,7 +490,7 @@ async fn test_esi_corporation_structures_timers_and_online_services() {
 // parity: feat:ui.map-visited-systems
 async fn test_map_visited_systems_tracking_on_system_entry() {
     eve_testkit::attest(&["feat:ui.map-visited-systems"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;

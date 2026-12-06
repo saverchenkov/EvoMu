@@ -243,19 +243,6 @@ fn reg_assetholding(
     );
 }
 
-fn reg_economy_pi(
-    router: &PublicGatewayRouter,
-    db: &Arc<WorldRepository>,
-    sde: &Arc<SdeRegistry>,
-) {
-    crate::services::quasar_economy_planetary_industry::register_economy_planetary_industry_handlers(
-        router,
-        Arc::clone(db),
-        Arc::clone(sde),
-        Arc::clone(&router.descriptors),
-    );
-}
-
 fn reg_fleet_navigation(
     router: &PublicGatewayRouter,
     db: &Arc<WorldRepository>,
@@ -334,10 +321,6 @@ pub(crate) const QUASAR_SERVICE_REGISTRARS: &[QuasarServiceRegistration] = &[
     QuasarServiceRegistration {
         name: "quasar_assetholding_entitlements",
         register: reg_assetholding,
-    },
-    QuasarServiceRegistration {
-        name: "quasar_economy_planetary_industry",
-        register: reg_economy_pi,
     },
     QuasarServiceRegistration {
         name: "quasar_fleet_navigation_services",
@@ -546,12 +529,6 @@ pub(crate) const TEARDOWN_HOOK_REGISTRATIONS: &[TeardownHookRegistration] = &[
         ),
     },
     TeardownHookRegistration {
-        id: TeardownHookId::CancelOpenTradesForCharacter,
-        handler: TeardownHookHandler::CancelOpenTrades(
-            crate::services::wallet_services_ext::cancel_open_trades_for_character,
-        ),
-    },
-    TeardownHookRegistration {
         id: TeardownHookId::CollectActiveSystemWideEffectsInSystem,
         handler: TeardownHookHandler::CollectActiveSystemWideEffects(
             crate::services::notify_emitters_tournaments_anomalies::collect_active_system_wide_effects_in_system,
@@ -594,9 +571,6 @@ pub(crate) const DEFAULT_TEARDOWN_HOOKS: TeardownHookTable =
 /// (`#1682` Track 5a-2a, Track 5c), keeping `router/context.rs` decoupled from `social`, `economy`,
 /// and `platform` lifecycle/startup/tick/gameplay-event handlers.
 pub(crate) fn install_default_service_layer_bundles(ctx: &mut ServerContext) {
-    ctx.install_service_layer_bundle(
-        crate::services::descriptors::economy::economy_lifecycle_bundle(),
-    );
     ctx.install_service_layer_bundle(
         crate::services::descriptors::foundation::foundation_lifecycle_bundle(),
     );

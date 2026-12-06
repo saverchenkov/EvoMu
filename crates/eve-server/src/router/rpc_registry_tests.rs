@@ -207,12 +207,6 @@ async fn server_context_routes_compiled_rpcs_and_rejects_unregistered_migrated_m
         ("bannedwords", "unregistered_banned_method"), // rpc-lint: allow negative dispatch test fixture
         ("search", "UnregisteredSearchMethod"), // rpc-lint: allow negative dispatch test fixture
         ("ingamereport", "unregistered_report"), // rpc-lint: allow negative dispatch test fixture
-        ("FastCheckoutService", "UnregisteredCheckoutMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("activityMgr", "UnregisteredActivityMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("LPStoreMgr", "UnregisteredLpMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("LPSvc", "UnregisteredLpSvcMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("rewardMgr", "UnregisteredRewardMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("RWManager", "unregistered_rw_method"), // rpc-lint: allow negative dispatch test fixture
         ("operationsManager", "unregistered_operation"), // rpc-lint: allow negative dispatch test fixture
         ("survey", "UnregisteredSurveyMethod"), // rpc-lint: allow negative dispatch test fixture
         ("eventLog", "UnregisteredTelemetryMethod"), // rpc-lint: allow negative dispatch test fixture
@@ -713,7 +707,6 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("services/cosmetics_events.rs", 1),
         ("services/cosmetics_ui_ops.rs", 30),
         ("services/config_service.rs", 20),
-        ("services/hypernet_raffle_ops.rs", 18),
         ("services/implant_plugging.rs", 3),
         ("services/pve_incursion_sites.rs", 4),
         ("services/security_mgr.rs", 1),
@@ -722,12 +715,6 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("services/fw_gameplay_rpc.rs", 28),
         ("services/insurgency_services.rs", 4),
         ("services/sov_warzone_dynamic.rs", 11),
-        ("services/industry_facilities_bps.rs", 12),
-        ("services/pi_colonies.rs", 8),
-        ("services/pi_orbital_registry.rs", 4),
-        ("services/pi_orbitals_gm.rs", 9),
-        ("services/pi_orbitals.rs", 17),
-        ("services/market_orders_escrow.rs", 5),
         ("services/fitting_dogma_ops.rs", 10),
         ("services/fitting_mgr_service.rs", 22),
         ("services/fitting_saved_multifit.rs", 17),
@@ -751,13 +738,13 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
     assert!(
-        COMPILED_RPC_MODULES.len() >= 41,
-        "expected Track 2A + 2B module count >= 41, got {}",
+        COMPILED_RPC_MODULES.len() >= 34,
+        "expected Track 2A + 2B core module count >= 34, got {}",
         COMPILED_RPC_MODULES.len()
     );
     assert!(
-        registry.all_entries().len() >= 457,
-        "expected Track 2A + 2B entries >= 457, got {}",
+        registry.all_entries().len() >= 384,
+        "expected Track 2A + 2B core entries >= 384, got {}",
         registry.all_entries().len()
     );
 
@@ -766,8 +753,6 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("shipCosmeticsMgr", "GiveSkin"),
         ("shipCosmeticsMgr", "ActivateSkinLicense"),
         ("config", "GetMap"),
-        ("raffleProxy", "AmIBanned"),
-        ("raffleProxy", "Grab"),
         ("incursion", "GetIncursionLPLog"),
         ("securityMgr", "get_modified_systems"),
         ("publicQaToolsServer", "MoveMeTo"),
@@ -775,12 +760,6 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("facWarMgr", "GetSolarSystemLPs"),
         ("insurgencySolarsystem", "GetAllVisibleCampaigns"),
         ("dynamicResourceCacheMgr", "GetDynamicResourceSettings"),
-        ("blueprintManager", "GetLimits"),
-        ("planetMgr", "GetColony"),
-        ("planetOrbitalRegistryBroker", "GetSettingsInfo"),
-        ("planetMgr", "GMGetCompleteResource"),
-        ("planetMgr", "GetProgramResultInfo"),
-        ("marketProxy", "GetOldPriceHistory"),
         ("dogmaIM", "ShipOnlineModules"),
         ("charFittingMgr", "GetFittings"),
         ("insuranceSvc", "GetInsurancePrices"),
@@ -806,13 +785,9 @@ async fn track_2b_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     sess.role = ServerContext::ROLE_GM_CANONICAL_MASK;
     let kw = HashMap::new();
 
-    // Sync path: config.GetMap, blueprintManager.GetLimits
+    // Sync path: config.GetMap
     assert!(ctx
         .dispatch_rpc(&mut sess, "config", None, "GetMap", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "blueprintManager", None, "GetLimits", &[], &kw, None)
         .await
         .is_ok());
 
@@ -859,67 +834,6 @@ async fn track_2b_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
         .await
         .expect_err("missing typeID produces domain error");
     assert_eq!(skin_err.code, "InvalidSkinLicenseType");
-
-    // BoundAsync sync-wrapped path: planetOrbitalRegistryBroker.GetSettingsInfo
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "planetOrbitalRegistryBroker",
-            None,
-            "GetSettingsInfo",
-            &[PyRep::Integer(40_009_082)],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-
-    // Preserved abyssal pocket restriction in industry_facilities_bps::dispatch_rpc
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "map",
-            None,
-            "GetIndustryCostModifier",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    let prev_char_loc = ctx.db.with_mut_snapshot(|snap| {
-        let ch = snap
-            .characters
-            .get_mut(&90_000_001)
-            .expect("demo character 90_000_001 exists");
-        let prev = (ch.solar_system_id, ch.station_id, ch.structure_id);
-        ch.solar_system_id = 32_000_001;
-        ch.station_id = None;
-        ch.structure_id = None;
-        prev
-    });
-    let mut abyss_sess = sess.clone();
-    abyss_sess.solar_system_id = Some(32_000_001);
-    abyss_sess.station_id = None;
-    abyss_sess.structure_id = None;
-    let abyss_err = ctx
-        .dispatch_rpc(
-            &mut abyss_sess,
-            "map",
-            None,
-            "GetIndustryCostModifier",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("abyssal map restriction must block map.GetIndustryCostModifier");
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&90_000_001) {
-            (ch.solar_system_id, ch.station_id, ch.structure_id) = prev_char_loc;
-        }
-    });
-    assert_eq!(abyss_err.code, "MapDisabledInAbyssalSpace");
 
     // Unregistered methods on newly migrated top-level services must fail with UnimplementedRPC
     for (svc, method) in [
@@ -1067,12 +981,9 @@ fn track_2c_registry_registers_all_modules_without_duplicates() {
         COMPILED_RPC_MODULES.iter().map(|m| m.file).collect();
     let expected_track_2c = [
         ("services/space_entity_mining.rs", 5usize),
-        ("services/contracts_service.rs", 20),
         ("services/map_service.rs", 16),
         ("services/shipcaster_ops.rs", 6),
         ("services/abyssal_void_mgr.rs", 8),
-        ("services/market_contracts.rs", 26),
-        ("services/wallet_serverops.rs", 35),
         ("services/notify_emitters_skills_trade_godma.rs", 4),
         ("services/structure_profiles_directory.rs", 7),
         ("services/structure_profiles_rpc.rs", 16),
@@ -1101,32 +1012,22 @@ fn track_2c_registry_registers_all_modules_without_duplicates() {
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
     assert!(
-        COMPILED_RPC_MODULES.len() >= 59,
-        "expected Track 2A + 2B + 2C core module count >= 59, got {}",
+        COMPILED_RPC_MODULES.len() >= 56,
+        "expected Track 2A + 2B + 2C core module count >= 56, got {}",
         COMPILED_RPC_MODULES.len()
     );
     assert!(
-        registry.all_entries().len() >= 782,
-        "expected Track 2A + 2B + 2C core entries >= 782, got {}",
+        registry.all_entries().len() >= 701,
+        "expected Track 2A + 2B + 2C core entries >= 701, got {}",
         registry.all_entries().len()
     );
 
     for (svc, method) in [
         ("reprocessingSvc", "GetQuotes"),
-        ("contractProxy", "GetLoginInfo"),
-        ("contractProxy", "NumOutstandingContracts"),
-        ("marketProxy", "GetPlexOrders"),
-        ("account", "GetCashBalance"),
-        ("vaultManager", "get_account_balance"),
         ("map", "GetBeaconCount"),
         ("shipCasterLauncherMgr", "GetFactionsWithShipcaster"),
         ("abyssalMgr", "ClientIsReady"),
         ("voidSpaceMgr", "ClientIsReady"),
-        ("posMgr", "SetSessionCheck"),
-        ("billMgr", "GetCorporationBills"),
-        ("account", "GetDefaultContactCost"),
-        ("machoNet", "GetClusterGameStatisticsForClient"),
-        ("pingService", "Ping"),
         ("browserLockdownSvc", "IsBrowserInLockdown"),
         ("structureDirectory", "GetMyCharacterStructures"),
         ("structureProfiles", "GetProfiles"),
@@ -1167,52 +1068,9 @@ async fn track_2c_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     sess.role = ServerContext::ROLE_GM_CANONICAL_MASK;
     let kw = HashMap::new();
 
-    // Sync path: contracts_service, character_skill_ops, corp_registry_ops, market_contracts,
-    // wallet_serverops, fleet_social_chat_auth_ops, fleet_social_mail, mailing_lists_ops
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "contractProxy", None, "GetLoginInfo", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "contractProxy",
-            None,
-            "NumOutstandingContracts",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "account", None, "GetCashBalance", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "vaultManager",
-            None,
-            "get_account_balance",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    assert!(matches!(
-        ctx.dispatch_rpc(&mut sess, "pingService", None, "Ping", &[], &kw, None)
-            .await,
-        Ok(PyRep::Integer(_))
-    ));
-    assert!(matches!(
-        ctx.dispatch_rpc(&mut sess, "posMgr", None, "SetSessionCheck", &[], &kw, None)
-            .await,
-        Ok(PyRep::Bool(true))
-    ));
     // SyncReadOnlySession path: map_service, notify_emitters_skills_trade_godma
-    // (charMgr/mailMgr/mailingListsMgr live in `eve-server-social` and are tested there).
+    // (economy RPCs like pingService/posMgr/reprocessingSvc live in `eve-server-economy`,
+    // and charMgr/mailMgr/mailingListsMgr live in `eve-server-social` and are tested there).
     assert!(matches!(
         ctx.dispatch_rpc(&mut sess, "map", None, "GetBeaconCount", &[], &kw, None)
             .await,
@@ -1514,36 +1372,6 @@ async fn track_2c_abyssal_in_pocket_guards_and_macho_net_metrics_preserved() {
             .expect_err("abyssal guard must block scanMgr/scanSvc d-scan");
         assert_eq!(dscan_err.code, "CannotDscanInThisSystem");
     }
-
-    let before_calls = ctx
-        .cluster_state
-        .read()
-        .expect("cluster_state rwlock")
-        .calls_received
-        .get("machoNet")
-        .copied()
-        .unwrap_or(0);
-    assert!(ctx
-        .dispatch_rpc(
-            &mut abyss_sess,
-            "machoNet",
-            None,
-            "GetClusterGameStatisticsForClient",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    let after_calls = ctx
-        .cluster_state
-        .read()
-        .expect("cluster_state rwlock")
-        .calls_received
-        .get("machoNet")
-        .copied()
-        .unwrap_or(0);
-    assert_eq!(after_calls, before_calls + 1);
 }
 
 #[test]
@@ -1554,8 +1382,6 @@ fn track_2d_registry_registers_all_modules_without_duplicates() {
         ("services/cluster_macho_misc_services.rs", 2usize),
         ("services/macho_cluster_mgmt.rs", 29),
         ("services/serverops_cluster.rs", 12),
-        ("services/market_trading.rs", 11),
-        ("services/wallet_ledger.rs", 5),
         ("services/agents_missions.rs", 20),
         ("services/structure_acl_defense_rules.rs", 8),
         ("services/station_structure.rs", 23),
@@ -1574,18 +1400,18 @@ fn track_2d_registry_registers_all_modules_without_duplicates() {
         );
         track_2d_total += expected_len;
     }
-    assert_eq!(track_2d_total, 110);
+    assert_eq!(track_2d_total, 94);
 
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
     assert!(
-        COMPILED_RPC_MODULES.len() >= 67,
-        "expected Track 2A..2D+ core module count >= 67, got {}",
+        COMPILED_RPC_MODULES.len() >= 55,
+        "expected Track 2A..2D+ core module count >= 55, got {}",
         COMPILED_RPC_MODULES.len()
     );
     assert!(
-        registry.all_entries().len() >= 888,
-        "expected Track 2A..2D core entries >= 888, got {}",
+        registry.all_entries().len() >= 718,
+        "expected Track 2A..2D core entries >= 718, got {}",
         registry.all_entries().len()
     );
 
@@ -1599,10 +1425,6 @@ fn track_2d_registry_registers_all_modules_without_duplicates() {
     for (svc, method) in [
         ("machoNet", "GetGlobalConfig"),
         ("cluster", "SetServiceState"),
-        ("marketProxy", "GetMarketGroups"),
-        ("account", "GiveCashFromCorpAccount"),
-        ("account", "GetTransactions"),
-        ("invbroker", "DepositPlexToVault"),
         ("agentMgr", "GetAgents"),
         ("ownerGroupManager", "GetMyGroups"),
         ("stationSvc", "GetAllianceSystems"),
@@ -1697,15 +1519,7 @@ async fn track_2d_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     assert_eq!(after_cluster, before_cluster + 2);
 
     // Sync, Async, and BoundAsync core Track 2D module routing
-    // (social Track 2D RPCs charMgr/fleetSvc/warRegistry/corpRecProxy/corpmgr/LSC/charUnboundMgr live in `eve-server-social`).
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "marketProxy", None, "GetMarketGroups", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "account", None, "GetEntryTypes", &[], &kw, None)
-        .await
-        .is_ok());
+    // (`eve-server-economy` covers marketProxy/account; `eve-server-social` covers charMgr/fleetSvc/etc.).
     assert!(ctx
         .dispatch_rpc(&mut sess, "agentMgr", None, "GetAgents", &[], &kw, None)
         .await
@@ -1768,7 +1582,6 @@ async fn track_2d_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     for (svc, method) in [
         ("machoNet", "UnregisteredMachoNetMethod"), // rpc-lint: allow negative dispatch test fixture
         ("cluster", "UnregisteredClusterMethod"), // rpc-lint: allow negative dispatch test fixture
-        ("marketProxy", "UnregisteredMarketMethod"), // rpc-lint: allow negative dispatch test fixture
         ("agentMgr", "UnregisteredAgentMethod"), // rpc-lint: allow negative dispatch test fixture
         ("ownerGroupManager", "UnregisteredAclGroupMethod"), // rpc-lint: allow negative dispatch test fixture
         ("warRegistry", "UnregisteredWarMethod"), // rpc-lint: allow negative dispatch test fixture
@@ -1790,19 +1603,19 @@ async fn track_2d_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
 fn rpc_registry_build_enforces_caller_class_table_and_naming_invariants() {
     let registry = RpcRegistry::build();
     let entries = registry.all_entries();
-    assert_eq!(entries.len(), 1291);
+    assert_eq!(entries.len(), 1062);
 
     let count_class = |target: RpcCallerClass| -> usize {
         entries.iter().filter(|e| e.caller == target).count()
     };
     assert_eq!(count_class(RpcCallerClass::PreAuth), 11);
-    assert_eq!(count_class(RpcCallerClass::Account), 80);
+    assert_eq!(count_class(RpcCallerClass::Account), 74);
     assert_eq!(count_class(RpcCallerClass::SeniorGm), 0);
-    assert_eq!(count_class(RpcCallerClass::Qa), 6);
-    assert_eq!(count_class(RpcCallerClass::Gm), 26);
+    assert_eq!(count_class(RpcCallerClass::Qa), 5);
+    assert_eq!(count_class(RpcCallerClass::Gm), 25);
     assert_eq!(
         count_class(RpcCallerClass::Character),
-        entries.len() - 11 - 80 - 6 - 26
+        entries.len() - 11 - 74 - 5 - 25
     );
 
     // Exceptions and non-default spot checks required by Step 1 + Step 2 contracts.
@@ -1827,8 +1640,6 @@ fn rpc_registry_build_enforces_caller_class_table_and_naming_invariants() {
         ("userSvc", "CastUpvote"),
         // rpc-lint: allow legacy Crucible / parity ledger service feat:character.portrait-upload
         ("photoUploadSvc", "Upload"),
-        ("localizationServer", "UpdateLocalizationQAWrap"),
-        ("localizationServer", "ReloadFSDPickle"),
     ] {
         assert_eq!(
             registry.lookup(svc, method).unwrap().caller,
@@ -2114,7 +1925,6 @@ fn rpc_family_descriptors_assemble_identical_set_to_default_compiled_and_catalog
             "pve",
             "structures",
             "space",
-            "economy",
         ]
     );
 

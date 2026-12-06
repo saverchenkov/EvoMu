@@ -37,8 +37,6 @@ pub(super) const CODE_SHIP_NOT_IN_SPACE: &str = "ShipNotInSpace";
 const CODE_TARGETING_FAILED: &str = "TargetingFailed";
 pub(super) const CODE_INVALID_TARGET: &str = "InvalidTarget";
 const CODE_OWNERSHIP_OR_LOCATION: &str = "OwnershipOrLocationViolation";
-const CODE_CONTRACT_OWNERSHIP: &str = "ContractOwnershipViolation";
-const CODE_INVALID_CONTRACT_STATE: &str = "InvalidContractState";
 pub(super) const CODE_NOT_ENOUGH_CAPACITOR: &str = "NotEnoughCapacitor";
 const CODE_WEAPONS_TIMER_ACTIVE: &str = "WeaponsTimerActive";
 pub(super) const CODE_SHIP_IN_WARP: &str = "ShipInWarp";
@@ -1086,17 +1084,19 @@ pub(super) fn ensure_nullsec_system(sde: &mut Arc<SdeRegistry>) -> u32 {
 fn live_client_error_services_have_zero_raw_amended_sites() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let src_dir = manifest_dir.join("src");
-    let social_src_dir = manifest_dir
-        .parent()
-        .expect("crates dir")
-        .join("eve-server-social/src");
+    let crates_dir = manifest_dir.parent().expect("crates dir");
+    let economy_src_dir = crates_dir.join("eve-server-economy/src");
+    let social_src_dir = crates_dir.join("eve-server-social/src");
     assert_eq!(MIGRATED_LIVE_ERROR_FILES.len(), 24);
 
     let mut violations = Vec::new();
     for rel_file in MIGRATED_LIVE_ERROR_FILES {
         let primary = src_dir.join(rel_file);
+        let economy = economy_src_dir.join(rel_file);
         let path = if primary.is_file() {
             primary
+        } else if economy.is_file() {
+            economy
         } else {
             social_src_dir.join(rel_file)
         };
@@ -1958,67 +1958,6 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::None, PyRep::Integer(child_cont_id), PyRep::Integer(InventoryFlag::Hangar as i64)], None,
     ).await.expect("handled").expect_err("container hierarchy ownership mismatch must fail");
     assert_ownership_violation("reprocessingSvc", "Reprocess", Some(char_id), &parent_cont_err, foreign_parent_cont_id, Some(foreign_cid), Some(station_id), Some(char_id), Some(station_id));
-
-    // 4. market_contracts: contractProxy.FinishAuction ownership + state violations
-    let auc_owner_err = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "contractProxy",
-            None,
-            "FinishAuction",
-            &[PyRep::Integer(open_auc_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("non-owner FinishAuction must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "contractProxy",
-        "FinishAuction",
-        Some(char_id),
-        &auc_owner_err,
-        CODE_CONTRACT_OWNERSHIP,
-        UserErrorKey::AccessDenied,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::OwnershipOrLocationViolation {
-            item_id: open_auc_id,
-            owner_id: Some(char_id),
-            location_id: None,
-            required_owner_id: Some(foreign_cid),
-            required_location_id: None,
-        }
-    );
-
-    let auc_state_err = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "contractProxy",
-            None,
-            "FinishAuction",
-            &[PyRep::Integer(finished_auc_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("finished FinishAuction must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "contractProxy",
-        "FinishAuction",
-        Some(char_id),
-        &auc_state_err,
-        CODE_INVALID_CONTRACT_STATE,
-        UserErrorKey::ConContractNotOutstanding,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InvalidContractState {
-            contract_id: finished_auc_id,
-            expected_state: "Outstanding".into(),
-            actual_state: "Finished".into(),
-        }
-    );
 }
 
 #[tokio::test]

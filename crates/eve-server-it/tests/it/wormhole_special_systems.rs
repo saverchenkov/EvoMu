@@ -35,7 +35,7 @@ fn ctx_with_real_sde() -> ServerContext {
         Err(_) => Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
     };
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx
@@ -734,7 +734,7 @@ async fn quasar_rpc(
 
 #[tokio::test]
 async fn test_plan_c5_mn01_mn02_mining_sde_and_belt_balls() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sde = &ctx.sde;
 
     // MN-01: Veldspar (1230) -> Tritanium (34) only
@@ -782,7 +782,7 @@ async fn test_plan_c5_mn01_mn02_mining_sde_and_belt_balls() {
 
 #[tokio::test]
 async fn test_plan_mn17_mn18_npc_mining_ops_and_mining_missions() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // MN-17: LivingWorldDirector seeded convoys include MiningOp fleets
     let director = LivingWorldDirector::new_seeded();
@@ -828,7 +828,7 @@ async fn test_plan_mn17_mn18_npc_mining_ops_and_mining_missions() {
 
 #[tokio::test]
 async fn test_plan_so5_exploration_anomalies_probes_dscan_and_dungeons() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let empty_kw = HashMap::new();
 
     // Negative/auth check on scanSvc
@@ -900,7 +900,7 @@ async fn test_plan_d6_single_source_of_truth_and_sqlite_restart() {
     let _ = std::fs::remove_file(&db_path);
 
     {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         let empty_kw = HashMap::new();
 
@@ -946,7 +946,7 @@ async fn test_plan_d6_single_source_of_truth_and_sqlite_restart() {
     }
 
     // Reopen SQLite and verify contact survived restart
-    let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut authed2 = authed_demo_session(&ctx2, 7303).await;
     let contacts = ctx2
         .dispatch_rpc(
@@ -974,7 +974,7 @@ async fn test_plan_t8_t9_atomic_rollback_and_crash_restart_invariants() {
     let _ = std::fs::remove_file(&db_path);
 
     let (initial_isk, initial_plex) = {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         let _sess = authed_demo_session(&ctx, 7401).await;
         let (before_isk, before_plex) = ctx
@@ -1010,7 +1010,7 @@ async fn test_plan_t8_t9_atomic_rollback_and_crash_restart_invariants() {
     };
 
     // T-9: Crash/restart recovery preserves committed state with zero duplication/loss
-    let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (restarted_isk, restarted_plex) = ctx2
         .db
         .with_snapshot(|snap| {
@@ -1026,7 +1026,7 @@ async fn test_plan_t8_t9_atomic_rollback_and_crash_restart_invariants() {
 
 #[tokio::test]
 async fn test_plan_q3_q4_q5_quasar_gateway_domains() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // Negative/auth check: unauthenticated Quasar request must return STATUS_UNAUTHORIZED
     let mut unauth = SessionState::new(7501);
@@ -1079,7 +1079,7 @@ async fn test_plan_q3_q4_q5_quasar_gateway_domains() {
 
 #[tokio::test]
 async fn test_plan_q6_q7_q8_t10_quasar_and_client_oracle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut authed = authed_demo_session(&ctx, 7601).await;
 
     let q6_resp = quasar_rpc(

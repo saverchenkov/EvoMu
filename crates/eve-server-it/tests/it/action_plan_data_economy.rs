@@ -514,7 +514,7 @@ async fn test_plan_dg1_dogma_modifier_engine_rifter_overdrives() {
 // plan: E-1, plan: E-2
 #[tokio::test]
 async fn test_plan_e1_e2_market_fees_order_lifecycle_escrow() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 201, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 202, "other", "other-secret", 90_000_002).await;
@@ -711,7 +711,7 @@ async fn test_plan_e1_e2_market_fees_order_lifecycle_escrow() {
 // plan: E-3
 #[tokio::test]
 async fn test_plan_e3_contracts_item_exchange_and_courier() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 301, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 302, "other", "other-secret", 90_000_002).await;
 
@@ -868,7 +868,7 @@ async fn test_plan_e3_contracts_item_exchange_and_courier() {
 // ====================================================================
 #[tokio::test]
 async fn test_plan_c5_mining_belts_lasers_and_depletion() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 401, "demo", "demo-secret", char_id).await;
@@ -961,7 +961,7 @@ async fn test_plan_c5_mining_belts_lasers_and_depletion() {
 // ====================================================================
 #[tokio::test]
 async fn test_plan_c6_reprocessing_yield_tax_and_materials() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 501, "demo", "demo-secret", char_id).await;

@@ -51,7 +51,7 @@ async fn test_petitioner_lifecycle_create_chat_ratings() {
     // parity: rpc:petitioner.CreatePetition, rpc:petitioner.MayPetition, rpc:petitioner.HasOpenTickets
     // parity: rpc:petitioner.PetitionerChat, rpc:petitioner.PetitioneeChat, rpc:petitioner.ClosePetition
     // parity: rpc:petitioner.AddPetitionRating, rpc:petitioner.UpdatePetitionRating
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = login_char(&ctx, 61_001, "demo", "demo-secret", PILOT_1).await;
     let mut p2 = login_char(&ctx, 61_002, "other", "other-secret", PILOT_2).await;
 
@@ -255,7 +255,7 @@ async fn test_petitioner_cancellation_and_queues() {
     // parity: rpc:petitioner.CancelPetition, rpc:petitioner.DeletePetition, rpc:petitioner.GetQueues
     // parity: rpc:petitioner.GetPetitionQueue, rpc:petitioner.ClaimPetition, rpc:petitioner.UnClaimPetition
     // parity: rpc:petitioner.GetClaimedPetitions, rpc:petitioner.EscalatePetition
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = login_char(&ctx, 61_004, "demo", "demo-secret", PILOT_1).await;
     let mut p2 = login_char(&ctx, 61_005, "other", "other-secret", PILOT_2).await;
 
@@ -497,7 +497,7 @@ async fn test_petitioner_messages_logs_and_unread() {
     // parity: rpc:petitioner.GetMyPetitionsEx, rpc:petitioner.GetPetitionMessages, rpc:petitioner.GetUnreadMessages
     // parity: rpc:petitioner.MarkAsRead, rpc:petitioner.GetLog, rpc:petitioner.GetCategories
     // parity: rpc:petitioner.GetCategoryHierarchicalInfo
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = login_char(&ctx, 62_001, "demo", "demo-secret", PILOT_1).await;
     let mut p2 = login_char(&ctx, 62_002, "other", "other-secret", PILOT_2).await;
 
@@ -630,7 +630,7 @@ async fn test_petitioner_client_config_and_zendesk() {
     // parity: rpc:petitioner.GetCategoryProperties, rpc:petitioner.GetClientPickerInfo, rpc:petitioner.PropertyPopulationInfo
     // parity: rpc:petitioner.GetUserCatalogCountry, rpc:petitioner.GetZendeskJwtLink, rpc:petitioner.IsSerenity
     // parity: rpc:petitioner.IsZendeskEnabled, rpc:petitioner.IsZendeskSwapEnabled
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = login_char(&ctx, 62_004, "demo", "demo-secret", PILOT_1).await;
 
     // 1. GetCategoryProperties returns property descriptors matching client expectations
@@ -713,7 +713,7 @@ async fn test_petitioner_client_config_and_zendesk() {
 async fn test_r161_petitioner_remediations() {
     // parity: rpc:petitioner.UnClaimPetition, rpc:petitioner.EscalatePetition, rpc:petitioner.ClosePetition
     // parity: rpc:petitioner.MarkAsRead, rpc:petitioner.GetLog
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = login_char(&ctx, 63_001, "demo", "demo-secret", PILOT_1).await;
     ctx.db.provision_gm_account("gm_p1_fix", "gm-pass", GM_PILOT, "GM Pet Remediation");
     let mut gm = login_char(&ctx, 63_002, "gm_p1_fix", "gm-pass", GM_PILOT).await;

@@ -130,7 +130,7 @@ async fn test_structure_profiles_crud_service_acl_and_delayed_change() {
         "feat:structures.docking-acl",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let dir_char = 90_000_001;
@@ -332,7 +332,7 @@ async fn test_structure_profiles_crud_service_acl_and_delayed_change() {
 #[tokio::test]
 async fn test_structure_directory_visibility_and_sensitive_masking() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let dir_char = 90_000_001;
@@ -416,7 +416,7 @@ async fn test_structure_directory_visibility_and_sensitive_masking() {
 #[tokio::test]
 async fn test_structure_auto_defense_retaliation_and_highsec_concord_rules() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let dir_char = 90_000_001;
@@ -716,7 +716,7 @@ async fn test_mobile_depot_anchoring_refit_storage_reinforce() {
         "feat:structures.mobile-depot-lifetime-reinforce",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let _start_unix = ctx.now_unix();
     let ship_pos = DVec3::new(10_000_000.0, 10_000_000.0, 10_000_000.0);
@@ -933,7 +933,7 @@ async fn test_mobile_depot_lifetime_and_interaction_refresh() {
     // parity: feat:structures.mobile-depot-lifetime-reinforce
     eve_testkit::attest(&["feat:structures.mobile-depot-lifetime-reinforce"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let start_unix = ctx.now_unix();
     let ship_pos = DVec3::new(20_000_000.0, 20_000_000.0, 20_000_000.0);
@@ -992,7 +992,7 @@ async fn test_mobile_deploy_restrictions_and_gate_bubble_regression() {
     // parity: feat:structures.mobile-deploy-restrictions
     eve_testkit::attest(&["feat:structures.mobile-deploy-restrictions"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let ship_pos = DVec3::new(10_000_000.0, 10_000_000.0, 10_000_000.0);
     let _sess = setup_pilot(&ctx, 301, PILOT_1, SHIP_1, TEST_SYSTEM, ship_pos).await;
@@ -1236,7 +1236,7 @@ async fn test_mobile_tractor_unit_tractor_and_looting() {
         "feat:structures.mobile-tractor-rules",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let ship_pos = DVec3::new(40_000_000.0, 40_000_000.0, 40_000_000.0);
     let mut sess1 = setup_pilot(&ctx, 401, PILOT_1, SHIP_1, TEST_SYSTEM, ship_pos).await;
@@ -1402,7 +1402,7 @@ async fn test_mobile_tractor_unit_rules_and_destruction() {
     // parity: feat:structures.mobile-tractor-rules
     eve_testkit::attest(&["feat:structures.mobile-tractor-rules"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let _start_unix = ctx.now_unix();
     let ship_pos = DVec3::new(50_000_000.0, 50_000_000.0, 50_000_000.0);
@@ -1658,7 +1658,7 @@ async fn test_mobile_depot_cluster_tick_decay_vs_30day_lifetime() {
     // parity: feat:structures.mobile-depot-lifetime-reinforce
     eve_testkit::attest(&["feat:structures.mobile-depot-lifetime-reinforce"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let start_unix = ctx.now_unix();
     let ship_pos = DVec3::new(60_000_000.0, 60_000_000.0, 60_000_000.0);
@@ -1712,7 +1712,7 @@ async fn test_mobile_depot_multi_reinforcement_after_shield_regen() {
         "feat:structures.mobile-depot-lifetime-reinforce",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let ship_pos = DVec3::new(65_000_000.0, 65_000_000.0, 65_000_000.0);
     let mut sess = setup_pilot(&ctx, 602, PILOT_1, SHIP_1, TEST_SYSTEM, ship_pos).await;
@@ -1775,7 +1775,7 @@ async fn test_mobile_cyno_inhibitor_deploy_restrictions_and_suspect_flag() {
     // parity: feat:structures.mobile-deploy-restrictions
     eve_testkit::attest(&["feat:structures.mobile-deploy-restrictions"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let ship_pos = DVec3::new(70_000_000.0, 70_000_000.0, 70_000_000.0);
     let kw = HashMap::new();
@@ -2036,7 +2036,7 @@ async fn test_mobile_cyno_beacon_and_covert_mobile_cyno_beacon_lifecycle_and_fle
     // parity: feat:structures.mobile-cyno-beacon
     eve_testkit::attest(&["feat:structures.mobile-cyno-beacon"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let deep_pos = DVec3::new(80_000_000.0, 80_000_000.0, 80_000_000.0);
 
@@ -2336,7 +2336,7 @@ async fn test_mobile_micro_jump_unit_component_spool_mass_scram_and_concurrent_u
     // parity: feat:structures.mobile-micro-jump-unit
     eve_testkit::attest(&["feat:structures.mobile-micro-jump-unit"]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let base_pos = DVec3::new(90_000_000.0, 90_000_000.0, 90_000_000.0);
 
@@ -2582,7 +2582,7 @@ async fn test_mobile_observatory_restrictions_stabilization_and_decloak_pings() 
         "feat:structures.mobile-observatory-decloak-ping",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(42);
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(42);
     crate::common::pin_clock(&ctx);
     let deep_pos = DVec3::new(75_000_000.0, 75_000_000.0, 75_000_000.0);
 
@@ -2783,7 +2783,7 @@ async fn test_mobile_scan_inhibitor_and_mobile_siphon_unit_end_to_end() {
         "feat:structures.mobile-siphon",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let grid_origin = DVec3::new(65_000_000.0, 65_000_000.0, 65_000_000.0);
 
@@ -3249,7 +3249,7 @@ async fn test_1068_owner_group_get_groups_many_wire_ratcheted() {
     use eve_testkit::client_harness::ContractValidationMode;
     use std::sync::Arc;
 
-    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let sess = login_with_corp(&ctx, 10_680, 90_000_001, "T1068").await;
     let char_id = sess.character_id.expect("char_id");

@@ -1215,7 +1215,7 @@ fn effective_contract_helper_corp_roles(
 /// `contractProxy.DeleteContractNotification(contractID, forCorp)` and
 /// `contractProxy.DeleteNotification(contractID, forCorp)` (`contracts.pyj:881,1032`).
 /// Checks whether `char_id` holds CEO, Director, or Contract Manager role in `corp_id` at `now_unix`.
-pub(crate) fn has_corp_contract_role(
+pub fn has_corp_contract_role(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     corp_id: i64,
@@ -1564,8 +1564,7 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("map", "GetCurrentSovData", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
-#[path = "repair_service.rs"]
-pub mod repair_service;
+// Repairshop service (`repair_service.rs`) now lives in `crates/eve-server-economy/src/services/repair_service.rs`.
 
 #[cfg(test)] #[path = "sov_services_tests.rs"]
 mod sov_services_tests;

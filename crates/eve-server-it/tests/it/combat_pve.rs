@@ -164,7 +164,7 @@ async fn test_c2_hp_from_dogma_recharge_and_damage_notifications() {
     // HP from ship Dogma attributes (shield, armor, hull), recharge simulation,
     // and OnDamageStateChange notification emission.
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
     let ship_type_id = 587; // Rifter
@@ -286,7 +286,7 @@ async fn test_c3_death_pipeline_explosion_wreck_loot_pod_insurance_killmail() {
     // 50% loot drop / destroyed roll, capsule/pod ejection with session notification,
     // insurance payout calculation, killmail generation and persistence.
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let victim_ship_id = 100_000_001;
     let attacker_char_id = 90_000_002;
@@ -463,7 +463,7 @@ async fn test_c4_npc_spawns_ai_state_machine_and_dynamic_bounties() {
     // NPC AI state machine (idle -> chase -> orbit -> attack),
     // dynamic bounty payout based on NPC dogma bounty attribute.
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let killer_char_id = 90_000_001;
     let belt_pos = DVec3::new(100_000.0, 0.0, 50_000.0);
@@ -602,7 +602,7 @@ async fn test_c7_salvage_mechanics_tractor_beam_and_combat_drones() {
     // Salvage mechanics (salvager chance), tractor beam (pull wreck toward ship),
     // combat drone bandwidth & control (launch, recall, engage).
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142;
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
@@ -806,7 +806,7 @@ async fn test_c8_crimewatch_state_machine_timers_flags_and_concord() {
     // CrimeWatch state machine (weapon timer, PvP aggression timer,
     // suspect/criminal flags, CONCORD response timer by system security status).
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut cw_director = CrimeWatchDirector::new();
     let char_id = 90_000_001;
@@ -984,7 +984,7 @@ async fn test_c3_ship_death_session_change_timer_and_wreck_owner_victim() {
         "plan:C-3",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142u32;
     let (victim_id, attacker_id, looter_id) = (90_000_001i64, 90_000_002i64, 90_000_003i64);
     let (victim_ship_id, looter_ship_id) = (610_001_001i64, 610_001_003i64);
@@ -1135,7 +1135,7 @@ async fn test_c3_pod_death_corpse_implants_and_home_station_respawn() {
         "plan:C-3",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142u32;
     let home_station_id = 60_003_760i64;
     let (victim_id, attacker_id) = (90_000_001i64, 90_000_002i64);
@@ -1249,7 +1249,7 @@ async fn test_c3_wreck_abandon_and_empty_jetcan_despawn() {
         "plan:C-3",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142u32;
     let (owner_id, other_id) = (90_000_001i64, 90_000_002i64);
     let (owner_ship_id, other_ship_id) = (610_020_001i64, 610_020_002i64);
@@ -1372,7 +1372,7 @@ async fn test_c3_courier_package_destroyed_and_missile_death_pipeline() {
         "plan:C-3",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142u32;
     let start_station_id = 60_003_760i64;
     let (issuer_id, hauler_id, attacker_id) = (90_000_001i64, 90_000_002i64, 90_000_003i64);
@@ -1514,7 +1514,7 @@ async fn test_c4_npc_target_switching_and_clone_soldier_lowsec_spawns() {
         "plan:C-4",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Verify Clone Soldier security band gating (0.1..=0.4 low-sec only; never in high-sec or null-sec)
     for (sec, exp) in [(0.9, None), (0.5, None), (0.4, Some(33132)), (0.3, Some(33142)), (0.2, Some(33163)), (0.1, Some(33175)), (0.0, None), (-0.5, None)] {
@@ -1894,7 +1894,7 @@ pub(super) async fn spawn_ship_in_space(
 
 #[tokio::test]
 async fn test_feat_combat_pochven_loot_drop_e2e() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let pochven_sys = 30_000_157u32; // Otela (region 10_000_070 Pochven)
@@ -2030,7 +2030,7 @@ async fn test_feat_combat_pochven_loot_drop_e2e() {
 
 #[tokio::test]
 async fn test_feat_corporation_corp_project_contribution_methods_e2e() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = select_pilot(&ctx, 64_101, "demo", "demo-secret", PILOT_1).await;
@@ -2267,7 +2267,7 @@ async fn test_feat_corporation_corp_project_contribution_methods_e2e() {
     spawn_ship_in_space(&ctx, PILOT_2, ship_p2, fw_sys, DVec3::new(1_000.0, 0.0, 0.0), None).await;
     eve_server::services::insurgency_services::step_system_insurgency_tick_delta(&ctx, fw_sys, Some(10)).await;
     ctx.db.with_mut_snapshot(|s| {
-        eve_server::services::lp_store::record_lp_reward_log(s, PILOT_2, 1_000_180, 250, "FW Complex".into(), ctx.now_unix());
+        eve_server_economy::services::lp_store::record_lp_reward_log(s, PILOT_2, 1_000_180, 250, "FW Complex".into(), ctx.now_unix());
     });
 
     // 6. Damage ships
@@ -2360,7 +2360,7 @@ use glam::DVec3;
 #[tokio::test]
 async fn test_feat_corporation_member_audit_e2e() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = select_pilot(&ctx, 64_201, "demo", "demo-secret", PILOT_1).await;
@@ -2498,7 +2498,7 @@ async fn test_feat_corporation_member_audit_e2e() {
 #[tokio::test]
 async fn test_feat_corporation_structure_reinforce_default_e2e() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = select_pilot(&ctx, 64_301, "demo", "demo-secret", PILOT_1).await;

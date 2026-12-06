@@ -17,7 +17,7 @@ use crate::common;
 
 #[tokio::test]
 async fn test_zarzakh_gate_toll_and_journal() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let ship_id = 100_000_001_i64;
@@ -171,7 +171,7 @@ async fn test_zarzakh_gate_toll_and_journal() {
 
 #[tokio::test]
 async fn test_fulcrum_docking_and_alignment_services() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let ship_id = 100_000_001_i64;
@@ -373,7 +373,7 @@ async fn test_fulcrum_docking_and_alignment_services() {
 #[tokio::test]
 async fn test_pochven_mechanics_and_restrictions() {
     // parity: feat:structures.pochven-anchoring-restrictions
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let ship_id = 100_000_001_i64;
@@ -478,7 +478,7 @@ async fn test_pochven_mechanics_and_restrictions() {
 #[tokio::test]
 async fn test_zarzakh_bookmark_dscan_and_shipcaster_rules() {
     // parity: feat:navigation.zarzakh-bookmark-dscan-disabled, feat:navigation.zarzakh-capital-gate-ban
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let ship_id = 100_000_001_i64;

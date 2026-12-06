@@ -47,7 +47,7 @@ fn kv_map(rep: &PyRep) -> HashMap<String, PyRep> {
 #[tokio::test]
 async fn test_market_proxy_plex_and_order_rpcs() {
     // parity: rpc:marketProxy.StartupCheck, rpc:marketProxy.GetSystemAsks, rpc:marketProxy.GetHistoryForManyTypeIDs, rpc:marketProxy.GetCorporationOrders, rpc:marketProxy.GetMarketOrderHistory, rpc:marketProxy.ModifyPlexCharOrder, rpc:marketProxy.PlacePlexSellOrder, rpc:marketProxy.GetPlexBest, rpc:marketProxy.GetPlexOrders, rpc:marketProxy.GetPlexHistory, rpc:marketProxy.GetPlexNewPriceHistory, rpc:marketProxy.GetPlexOldPriceHistory
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 101, "demo", "demo-secret", 90_000_001).await;
     let empty_kw = HashMap::new();
@@ -254,7 +254,7 @@ async fn test_market_proxy_plex_and_order_rpcs() {
 #[tokio::test]
 async fn test_contract_proxy_and_insurance_rpcs() {
     // parity: rpc:contractProxy.GetContractListForOwner, rpc:contractProxy.GetMyBids, rpc:contractProxy.GetMyExpiredContractList, rpc:insuranceSvc.GetContracts, rpc:insuranceSvc.GetInsurancePrices
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 201, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 202, "other", "other-secret", 90_000_002).await;
@@ -607,7 +607,7 @@ fn kv_map(rep: &PyRep) -> HashMap<String, PyRep> {
 #[tokio::test]
 async fn test_bounty_proxy_and_kill_rights_rpcs() {
     // parity: rpc:bountyProxy.AddToBounty, rpc:bountyProxy.CancelSellKillRight, rpc:bountyProxy.GMClearBountyCache, rpc:bountyProxy.GMReimburseBounties, rpc:bountyProxy.GetBounties, rpc:bountyProxy.GetBountiesAndKillRights, rpc:bountyProxy.GetKillRightsOnCharacters, rpc:bountyProxy.GetMyBounties, rpc:bountyProxy.GetMyKillRights, rpc:bountyProxy.GetTopAllianceBounties
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 301, "demo", "demo-secret", 90_000_001).await;
     let _s2 = setup_pilot(&ctx, 302, "other", "other-secret", 90_000_002).await;
@@ -925,7 +925,7 @@ fn seed_hangar_item(snap: &mut eve_db::WorldStateSnapshot, type_id: TypeId, owne
 #[tokio::test]
 async fn test_market_price_history_authentic_aggregates_and_empty_untraded() {
     // parity: feat:market.price-history, rpc:marketProxy.GetHistoryForManyTypeIDs, rpc:marketProxy.GetNewPriceHistory, rpc:marketProxy.GetOldPriceHistory
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut seller_sess = setup_pilot(&ctx, 1201, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -1144,7 +1144,7 @@ const PYERITE: TypeId = 35;
 
 #[tokio::test]
 async fn test_market_price_history_buymultiple_and_modifyorder() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut seller_sess = setup_pilot(&ctx, 1301, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -1314,7 +1314,7 @@ const MEXALLON: TypeId = 36;
 
 #[tokio::test]
 async fn test_market_modify_sell_order_crossing() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut seller_sess = setup_pilot(&ctx, 1401, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -1423,7 +1423,7 @@ const ISOGEN: TypeId = 37;
 
 #[tokio::test]
 async fn test_market_modify_order_margin_shortfall() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut seller_sess = setup_pilot(&ctx, 1501, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -1506,7 +1506,7 @@ async fn test_market_modify_order_margin_shortfall() {
 
 #[tokio::test]
 async fn test_issue_631_buy_order_escrow_deducts_wallet_and_emits_on_account_change() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut buyer_sess = setup_pilot(&ctx, 1631, "other", "other-secret", BUYER_CHAR_ID).await;
@@ -1578,7 +1578,7 @@ async fn test_issue_631_buy_order_escrow_deducts_wallet_and_emits_on_account_cha
 
 #[tokio::test]
 async fn test_remote_immediate_buy_and_notifications_e2e() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut seller_sess = setup_pilot(&ctx, 1511, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -1651,7 +1651,7 @@ async fn test_remote_immediate_buy_and_notifications_e2e() {
 async fn issue_935_and_969_v24_contract_create_list_and_search_wire_flow() {
     use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let station_id = 60_003_760_i64;
@@ -1944,7 +1944,7 @@ async fn issue_1328_get_my_expired_contract_list_excludes_deleted_contracts() {
         InventoryItemRecord, IskCents,
     };
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let station_id = 60_003_760_i64;
@@ -2280,7 +2280,7 @@ async fn issue_1328_get_my_expired_contract_list_excludes_deleted_contracts() {
 async fn test_market_ticker_and_history_rpcs_prevent_zero_div_across_advancetime() {
     use eve_db::ledger::unix_secs_to_date_str;
     use eve_db::{IskCents, MarketHistoryDayRecord, MarketOrderRecord};
-    use eve_server::services::market_contracts::{
+    use eve_server_economy::services::market_contracts::{
         JITA_STATION_ID, PLEX_TYPE_ID, THE_FORGE_REGION_ID,
     };
 
@@ -2352,7 +2352,7 @@ async fn test_market_ticker_and_history_rpcs_prevent_zero_div_across_advancetime
         history
     }
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1901, "demo", "demo-secret", 90_000_001).await;
     let empty_kw = HashMap::new();

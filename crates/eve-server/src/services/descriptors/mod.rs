@@ -7,7 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod economy;
 pub mod foundation;
 pub mod meta;
 pub mod pve;
@@ -18,7 +17,7 @@ pub mod structures;
 use crate::router::rpc_registry::{CompiledRpcModule, RpcFamilyDescriptor};
 use crate::router::slash_registry::{SlashCommandEntry, SlashFamilyDescriptor};
 
-/// All compiled per-family RPC descriptors in layer order (`#1681`).
+/// Non-extracted core MachoNet RPC service-family descriptors owned directly by `eve-server`.
 pub const ALL_RPC_FAMILY_DESCRIPTORS: &[RpcFamilyDescriptor] = &[
     foundation::RPC_DESCRIPTOR,
     quasar::RPC_DESCRIPTOR,
@@ -26,10 +25,9 @@ pub const ALL_RPC_FAMILY_DESCRIPTORS: &[RpcFamilyDescriptor] = &[
     pve::RPC_DESCRIPTOR,
     structures::RPC_DESCRIPTOR,
     space::RPC_DESCRIPTOR,
-    economy::RPC_DESCRIPTOR,
 ];
 
-/// All compiled per-family slash-command descriptors in layer order (`#1681`).
+/// Non-extracted core slash-command family descriptors owned directly by `eve-server`.
 pub const ALL_SLASH_FAMILY_DESCRIPTORS: &[SlashFamilyDescriptor] = &[
     foundation::SLASH_DESCRIPTOR,
     quasar::SLASH_DESCRIPTOR,
@@ -37,7 +35,6 @@ pub const ALL_SLASH_FAMILY_DESCRIPTORS: &[SlashFamilyDescriptor] = &[
     pve::SLASH_DESCRIPTOR,
     structures::SLASH_DESCRIPTOR,
     space::SLASH_DESCRIPTOR,
-    economy::SLASH_DESCRIPTOR,
 ];
 
 const fn count_rpc_modules(descriptors: &[RpcFamilyDescriptor]) -> usize {

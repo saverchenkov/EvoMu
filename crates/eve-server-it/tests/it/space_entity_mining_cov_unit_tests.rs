@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 fn full_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| Arc::clone(&ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde)))
+    Arc::clone(SDE.get_or_init(|| Arc::clone(&ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde)))
 }
 
 #[tokio::test]
@@ -25,7 +25,7 @@ async fn reprocessing_quotes_and_reprocess_npc_structure_and_error_paths() {
     let ctx = ServerContext::with_sde_and_repository(
         full_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_700_000_000)));
 
     let char_id = 96_940_001i64;
@@ -406,7 +406,7 @@ async fn reprocess_stale_station_or_structure_output_hangar_and_guards_1563() {
 
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = TestContext::with_sde_and_repository_rate_budget_disabled(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = TestContext::with_sde_and_repository_rate_budget_disabled(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let uid = ctx.db.provision_player_account("reproc1563", "reproc1563-secret");
     let char_id = 940_001;

@@ -72,7 +72,7 @@ fn dict_entries(rep: &PyRep) -> &[(PyRep, PyRep)] {
 
 #[tokio::test]
 async fn test_season_manager_challenges_and_fsd_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let gm_id = 94_100_001i64;
@@ -295,7 +295,7 @@ async fn test_season_manager_challenges_and_fsd_live() {
 
 #[tokio::test]
 async fn test_login_campaign_lifecycle_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let char_id = 94_100_003i64;
@@ -399,7 +399,7 @@ async fn test_login_campaign_lifecycle_live() {
 
 #[tokio::test]
 async fn test_milestone_logon_and_claims_live() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let char_id = 94_100_004i64;

@@ -181,7 +181,7 @@ async fn quasar_skinr_drafts_and_titles_full_lifecycle() {
         "quasar:eveProto/generated/eve_public/cosmetic/character/title/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = build_sess(10_101, 90_000_101, 98_000_001);
@@ -422,7 +422,7 @@ async fn quasar_skinr_drafts_and_titles_full_lifecycle() {
 
 #[tokio::test]
 async fn quasar_daily_goals_configurable_and_admin_targeting() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = build_sess(20_101, 90_000_001, 98_000_001);

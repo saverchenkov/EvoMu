@@ -19,7 +19,7 @@ async fn test_b22_corp_governance_shares_dividends_ceo_divisions_autokick() {
         "feat:corporation.share-transfer",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 72_201, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_202, "other", "other-secret", PILOT_2).await;
 
@@ -349,7 +349,7 @@ async fn test_b22_corp_projects_and_npc_corp_rules() {
         "feat:esi.corporation.projects",
     ]);
 
-    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 72_301, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_302, "other", "other-secret", PILOT_2).await;
@@ -468,7 +468,7 @@ async fn test_b22_corp_projects_and_npc_corp_rules() {
     eve_server::services::combat_npc_encounters::record_npc_kill_progression(&ctx, PILOT_2, Some(10001));
     let now_unix = ctx.now_unix();
     ctx.db.with_mut_snapshot(|s| {
-        eve_server::services::lp_store::record_lp_reward_log(s, PILOT_2, 1_000_006, 25, "LP reward".into(), now_unix);
+        eve_server_economy::services::lp_store::record_lp_reward_log(s, PILOT_2, 1_000_006, 25, "LP reward".into(), now_unix);
     });
     assert_eq!(
         rpc(&ctx, &mut sess2, "invbroker", "DeliverToCorpHangar", &[PyRep::Integer(999_999_999), PyRep::Integer(1)]).await.unwrap_err().code,

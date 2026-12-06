@@ -18,13 +18,13 @@ use eve_proto::quasar::{
 use eve_proto::PyRep;
 use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
 use eve_server::router::ServerContext;
-use eve_server::services::hypernet_raffle_ops::{compute_required_hypercores, sweep_expired_raffles};
+use eve_server_economy::services::hypernet_raffle_ops::{compute_required_hypercores, sweep_expired_raffles};
 use eve_server::services::serverops_cluster::{
     execute_daily_maintenance_jobs, get_system_tidi_factor, get_system_worker_node,
     rebalance_overloaded_worker_nodes, reinforce_solar_system_for_fleet_fight,
     set_system_tidi_factor,
 };
-use eve_server::services::wallet_serverops::run_daily_downtime_and_jobs;
+use eve_server_economy::services::wallet_serverops::run_daily_downtime_and_jobs;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
@@ -181,7 +181,7 @@ fn uuid_msg(field: u32, uuid: &[u8; 16], out: &mut Vec<u8>) {
 // parity: quasar:eveProto/generated/eve_public/store/targetaudience/offer/api/requests_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nes_store_sde_hydration_catalog_and_purchase_flow() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_001i64;
@@ -275,7 +275,7 @@ async fn nes_store_sde_hydration_catalog_and_purchase_flow() {
 // parity: rpc:FastCheckoutService.RequestMiningCycleOutput
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payment_purchase_schedules_tokens_and_fast_checkout() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_011i64;
@@ -367,7 +367,7 @@ async fn payment_purchase_schedules_tokens_and_fast_checkout() {
 
     let disabled_fc = ctx.dispatch_rpc(&mut player, "FastCheckoutService", None, "BuyOffer", &[PyRep::Integer(1), PyRep::Integer(1)], &HashMap::new(), None).await.unwrap_err();
     assert_eq!(disabled_fc.code.as_str(), "FastCheckoutDisabled");
-    eve_server::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, uid, true);
+    eve_server_economy::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, uid, true);
     let missing_fc = ctx.dispatch_rpc(&mut player, "FastCheckoutService", None, "BuyOffer", &[PyRep::Integer(999_999), PyRep::Integer(1), PyRep::String("hash".into())], &HashMap::new(), None).await.unwrap_err();
     assert_eq!(missing_fc.code.as_str(), "OfferNotFound");
 
@@ -391,7 +391,7 @@ async fn payment_purchase_schedules_tokens_and_fast_checkout() {
 // parity: quasar:eveProto/generated/eve_public/freelance/contributionmethod/itemdelivery/api/notices_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freelance_project_delete_and_hypernet_relay_lifecycle() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let dir_cid = 2_115_400_021i64;
@@ -530,7 +530,7 @@ async fn entitlements_serverops_and_sqlite_restart_persistence() {
     let db_path = std::env::temp_dir().join(format!("evomu_shard4_ops_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("sqlite open"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_031i64;
@@ -559,7 +559,7 @@ async fn entitlements_serverops_and_sqlite_restart_persistence() {
     drop(ctx);
     drop(db);
     let reopened = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(Arc::clone(&reopened)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(Arc::clone(&reopened)).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert!((get_system_tidi_factor(&ctx2, JITA) - 0.35).abs() < 1e-6);
     reopened.with_snapshot(|snap| {
         assert_eq!(snap.characters[&cid].balance.0, 25_000_000_00);
@@ -571,6 +571,7 @@ async fn entitlements_serverops_and_sqlite_restart_persistence() {
 #[tokio::test]
 async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
     let ctx = ServerContext::new()
+        .with_service_layer_bundle(eve_server_economy::service_layer_bundle())
         .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (player_uid, player_cid) = ctx.db.with_snapshot(|snap| {
         let ch = snap.characters.values().next().expect("seeded player character");

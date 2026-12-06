@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use eve_server::router::{BoundObjectEntry, ServerContext};
-use eve_server::services::industry_pi::pi_orbitals::*;
+use eve_server_economy::services::industry_pi::pi_orbitals::*;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord,
     TrainedSkillRecord, VirtualServerClock, WorldRepository,
@@ -24,7 +24,7 @@ fn make_ctx_with_sde<F: FnOnce(&mut SdeRegistry)>(mutate_sde: F) -> ServerContex
     mutate_sde(&mut sde);
     let db = Arc::new(WorldRepository::with_demo_seed());
     let _ = db.acquire_online_lock(1, 501, Some(90_000_001), true, 1_775_400_000);
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_400_000)));
     ctx
 }
@@ -780,7 +780,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
 
 #[test]
 fn pi_services_never_hit_unmapped_custom_info_fallback() {
-    use eve_server::services::industry_pi::{handle as handle_industry_pi, pi_orbital_registry::handle_pi_orbital_registry};
+    use eve_server_economy::services::industry_pi::{handle as handle_industry_pi, pi_orbital_registry::handle_pi_orbital_registry};
 
     let ctx = make_ctx();
     let (sys_id, planet_id) = (30_000_142_u32, 40_009_082_i64);

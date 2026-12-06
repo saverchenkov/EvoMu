@@ -8,7 +8,7 @@ use std::sync::Arc;
 fn make_test_context() -> ServerContext {
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn make_agent(agent_id: i64, agent_type_id: u32, division_id: u32) -> AgentInfo {
@@ -120,7 +120,7 @@ fn resolve_mission_item_reward_covers_all_divisions_modulo_and_sde_fallbacks() {
     let ctx = ServerContext::with_sde_and_repository(
         Arc::new(sde.clone()),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let div19 = make_agent(1, 12, 19);
     assert_eq!(resolve_mission_item_reward(&ctx, &make_mission(0), Some(&div19)), Some((30_013, 8)));
     assert_eq!(resolve_mission_item_reward(&ctx, &make_mission(1), Some(&div19)), Some((30_832, 1)));
@@ -166,7 +166,7 @@ fn resolve_mission_item_reward_covers_all_divisions_modulo_and_sde_fallbacks() {
     let ctx_partial = ServerContext::with_sde_and_repository(
         Arc::new(sde.clone()),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(
         resolve_mission_item_reward(&ctx_partial, &make_mission(0), Some(&div19)),
         Some((30_832, 1))
@@ -177,7 +177,7 @@ fn resolve_mission_item_reward_covers_all_divisions_modulo_and_sde_fallbacks() {
     let ctx_empty = ServerContext::with_sde_and_repository(
         Arc::new(sde),
         Arc::new(WorldRepository::with_demo_seed()),
-    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert!(resolve_mission_item_reward(&ctx_empty, &make_mission(0), Some(&div19)).is_none());
 }
 

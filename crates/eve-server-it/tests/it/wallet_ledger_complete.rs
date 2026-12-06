@@ -124,7 +124,7 @@ fn div_balance(ctx: &ServerContext, corp: i64, div: u8) -> IskCents {
 async fn test_give_cash_from_corp_account_roles_and_journal() {
     // parity: feat:wallet.give-cash-corp, rpc:account.GiveCashFromCorpAccount
     eve_testkit::attest(&["feat:wallet.give-cash-corp", "rpc:account.GiveCashFromCorpAccount"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = pilot(&ctx, 801, "demo", "demo-secret", P1).await;
     let mut s2 = pilot(&ctx, 802, "other", "other-secret", P2).await;
@@ -230,7 +230,7 @@ async fn test_give_cash_from_corp_account_roles_and_journal() {
 async fn test_journal_carries_ref_type_amounts_balance_parties_reason_and_context() {
     // parity: feat:wallet.journal, feat:wallet.transactions, rpc:account.GetTransactions
     eve_testkit::attest(&["feat:wallet.journal", "feat:wallet.transactions", "rpc:account.GetTransactions"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = pilot(&ctx, 811, "demo", "demo-secret", P1).await;
     let mut s2 = pilot(&ctx, 812, "other", "other-secret", P2).await;
@@ -345,7 +345,7 @@ async fn test_journal_carries_ref_type_amounts_balance_parties_reason_and_contex
 async fn test_plex_vault_is_account_wide_and_deposit_moves_plex_items() {
     // parity: feat:wallet.plex-vault, rpc:vaultManager.get_account_balance, rpc:invbroker.DepositPlexToVault
     eve_testkit::attest(&["feat:wallet.plex-vault", "rpc:vaultManager.get_account_balance", "rpc:invbroker.DepositPlexToVault"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = pilot(&ctx, 821, "demo", "demo-secret", P1).await;
     // A second character on the same account sees the same vault.
     let (alt, uid) = ctx.db.with_mut_snapshot(|s| {
@@ -421,7 +421,7 @@ async fn test_plex_vault_is_account_wide_and_deposit_moves_plex_items() {
 async fn test_npc_seed_orders_skillbooks_blueprints_faction_items() {
     // parity: feat:market.npc-seed-orders
     eve_testkit::attest(&["feat:market.npc-seed-orders"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = pilot(&ctx, 831, "demo", "demo-secret", P1).await;
     let jita_faction = ctx.sde.stations[&JITA].owner_faction_id;
     // Every published, market-listed skillbook has an NPC sell order in Jita.
@@ -551,7 +551,7 @@ use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, Ty
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::wallet_serverops::{
+use eve_server_economy::services::wallet_serverops::{
     compute_required_hypercores, create_bill, process_due_automatic_bills,
     run_daily_downtime_and_jobs, CorpBillRecord, HYPERCORE_TYPE_ID,
 };
@@ -594,7 +594,7 @@ fn kv_i64(rep: &PyRep, key: &str) -> i64 {
 async fn test_corporation_and_personal_bills_and_autopay() {
     // parity: feat:wallet.bills
     eve_testkit::attest(&["feat:wallet.bills"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 881, "demo", "demo-secret", P1).await;
 
@@ -677,7 +677,7 @@ async fn test_corporation_and_personal_bills_and_autopay() {
 async fn test_new_eden_store_and_aurum_removal() {
     // parity: feat:removed.aurum-currency
     eve_testkit::attest(&["feat:removed.aurum-currency"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 882, "demo", "demo-secret", P1).await;
 
     let cats = rpc(&ctx, &mut s1, "storeManager", "get_categories", &[]).await.expect("get_categories");
@@ -715,7 +715,7 @@ async fn test_new_eden_store_and_aurum_removal() {
 async fn test_station_direct_trade_window() {
     // parity: feat:wallet.trade-window
     eve_testkit::attest(&["feat:wallet.trade-window"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 883, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 884, "other", "other-secret", P2).await;
 
@@ -859,7 +859,7 @@ async fn test_station_direct_trade_window() {
 
 #[tokio::test]
 async fn test_hypernet_relay_and_hypercore_scaling_and_expiry() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 885, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 886, "other", "other-secret", P2).await;
@@ -934,7 +934,7 @@ async fn test_hypernet_relay_and_hypercore_scaling_and_expiry() {
 async fn test_pos_towers_and_starbases_removed() {
     // parity: feat:removed.pos-towers
     eve_testkit::attest(&["feat:removed.pos-towers"]);
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 887, "demo", "demo-secret", P1).await;
 
     let towers = rpc(&ctx, &mut s1, "posMgr", "GetControlTowers", &[]).await.expect("GetControlTowers");
@@ -949,7 +949,7 @@ async fn test_pos_towers_and_starbases_removed() {
 
 #[tokio::test]
 async fn test_downtime_contract_expiry_settlement_and_corp_bill_division_isolation() {
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 888, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 889, "other", "other-secret", P2).await;
@@ -1109,7 +1109,7 @@ async fn test_downtime_contract_expiry_settlement_and_corp_bill_division_isolati
 #[tokio::test]
 async fn test_wallet_transactions_crowset_and_entry_types_live_client_compat() {
     use eve_db::ledger::{ref_types, JournalContext, JournalEntryInput, JournalMeta};
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 991, "demo", "demo-secret", P1).await;
     let kw = HashMap::new();
@@ -1227,7 +1227,7 @@ async fn test_give_cash_subcent_and_oversized_reason_rejected_with_sqlite_persis
     let corp_id = 98_123_779_i64;
 
     {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         ctx.db.with_mut_snapshot(|snap| {
@@ -1372,7 +1372,7 @@ async fn test_give_cash_subcent_and_oversized_reason_rejected_with_sqlite_persis
     }
 
     {
-        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let kw_empty = HashMap::new();
         let mut s2 = SessionState::new(9202);
         common::login_pilot(&ctx2, &mut s2, "other", "other-secret").await;

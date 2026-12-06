@@ -81,7 +81,7 @@ async fn test_d6_contacts_labels_blocklist_cspa_persist_across_sqlite_restart() 
     let (char_label_id, corp_label_id, ally_label_id, corp_id) = {
         let repo1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
         seed_repo_with_corp(&repo1);
-        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx1);
 
         let mut sess1 = login_and_select(&ctx1, 7101, "demo", 90_000_001).await;
@@ -113,7 +113,7 @@ async fn test_d6_contacts_labels_blocklist_cspa_persist_across_sqlite_restart() 
 
     // Restart server from the SQLite file on disk
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
 
     let mut sess1 = login_and_select(&ctx2, 7102, "demo", 90_000_001).await;
@@ -240,7 +240,7 @@ async fn test_d6_mail_state_labels_trash_mailing_lists_and_calendar_persist_acro
     let (mail_read_id, mail_trash_id, mail_del_id, mail_unread_id, custom_lbl_id, list_id, event_id) = {
         let repo1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
         seed_repo_with_corp(&repo1);
-        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx1);
 
         let mut sess1 = login_and_select(&ctx1, 7201, "demo", 90_000_001).await;
@@ -309,7 +309,7 @@ async fn test_d6_mail_state_labels_trash_mailing_lists_and_calendar_persist_acro
 
     // Restart server from disk
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
 
     let mut sess2 = SessionState::new(7203);
@@ -435,7 +435,7 @@ async fn test_d6_bookmarks_folders_subfolders_acls_and_expiry_persist_across_sql
     let (folder_id, subfolder_id, empty_subfolder_id, perm_bm_id, temp_bm_id) = {
         let repo1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
         seed_repo_with_corp(&repo1);
-        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx1);
         ctx1.db.with_mut_snapshot(|s| {
             s.access_groups.insert(1001, vec![90_000_001, 90_000_002]);
@@ -500,7 +500,7 @@ async fn test_d6_bookmarks_folders_subfolders_acls_and_expiry_persist_across_sql
 
     // Restart server at T + 1h (before the 3h expiry)
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
     ctx2.advance_virtual_clock(3_600);
 
@@ -594,7 +594,7 @@ async fn test_d6_chat_channels_motd_operators_password_and_bans_mutes_persist_ac
     let chan_id = {
         let repo1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
         seed_repo_with_corp(&repo1);
-        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx1);
 
         let mut sess1 = login_and_select(&ctx1, 7401, "demo", 90_000_001).await;
@@ -618,7 +618,7 @@ async fn test_d6_chat_channels_motd_operators_password_and_bans_mutes_persist_ac
 
     // Restart server from SQLite file
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
 
     let mut sess1 = login_and_select(&ctx2, 7402, "demo", 90_000_001).await;

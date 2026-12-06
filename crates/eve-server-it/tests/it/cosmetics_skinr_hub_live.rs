@@ -125,7 +125,7 @@ fn encode_pattern_slot(slot_id: u32, comp_id: u32) -> Vec<u8> {
 #[tokio::test]
 async fn test_cosmetics_skinr_designer_and_sequencing_studio_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let designer_cid = 90_000_901u32;
     let rifter_type = 587u32;
@@ -310,7 +310,7 @@ async fn test_cosmetics_skinr_designer_and_sequencing_studio_live() {
 #[tokio::test]
 async fn test_cosmetics_skinr_paragon_hub_market_and_skills_live() {
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let seller_cid = 90_000_911u32;

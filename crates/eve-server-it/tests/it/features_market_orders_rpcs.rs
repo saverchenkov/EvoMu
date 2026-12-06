@@ -96,7 +96,7 @@ async fn test_b22_contracts_blueprints_and_plastic_wrap_break() {
         "feat:contracts.item-exchange-blueprints-metadata",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 72_001, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_002, "other", "other-secret", PILOT_2).await;
 
@@ -288,7 +288,7 @@ async fn test_b22_corp_settings_mail_and_structure_defaults() {
         "feat:corporation.welcome-mail",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 72_101, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_102, "other", "other-secret", PILOT_2).await;
 

@@ -9,7 +9,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TrainedSkillRecord, T
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::industry_pi::MAX_DISPLAY_QUALITY;
+use eve_server_economy::services::industry_pi::MAX_DISPLAY_QUALITY;
 use std::collections::HashMap;
 
 const JITA_SOLAR_SYSTEM_ID: u32 = 30_000_142;
@@ -145,7 +145,7 @@ fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep
 #[tokio::test]
 async fn test_planet_mgr_colony_queries_and_network_updates() {
     // parity: rpc:planetMgr.GetColony, rpc:planetMgr.GetCommandCenterLevel, rpc:planetMgr.GetCommandPinsForPlanet, rpc:planetMgr.GetExtractorsForPlanet, rpc:planetMgr.GetFullNetworkForOwner, rpc:planetMgr.GetPin, rpc:planetMgr.UserAbandonPlanet, rpc:planetMgr.UserUpdateNetwork
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1101, "demo", "demo-secret", char_id).await;
@@ -312,7 +312,7 @@ async fn test_planet_mgr_colony_queries_and_network_updates() {
 #[tokio::test]
 async fn test_planet_mgr_resource_info_and_planet_queries() {
     // parity: rpc:planetMgr.GetLocalDistributionReport, rpc:planetMgr.GetPlanetInfo, rpc:planetMgr.GetPlanetResourceInfo, rpc:planetMgr.GetPlanetsForChar, rpc:planetMgr.GetProgramResultInfo, rpc:planetMgr.GetResourceData, rpc:planetMgr.id, rpc:planetMgr.planetID
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1102, "demo", "demo-secret", char_id).await;
@@ -519,13 +519,13 @@ async fn test_planet_mgr_resource_info_and_planet_queries() {
 
     // Verify coordinate-driven distribution changes when pin location moves
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = eve_server::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
+        let mut net = eve_server_economy::services::industry_pi::load_pi_network(snap, char_id, JITA_PLANET_ID, 3);
         if let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == ext_pin_id) {
             pin.latitude = 1.25;
             pin.longitude = -2.15;
             pin.extractor_heads.clear();
         }
-        eve_server::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
+        eve_server_economy::services::industry_pi::save_pi_network(snap, char_id, JITA_PLANET_ID, &net);
     });
     let dist_rep2 = rpc(&ctx, &mut sess, "planetMgr", "GetLocalDistributionReport", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(ext_pin_id)])
         .await

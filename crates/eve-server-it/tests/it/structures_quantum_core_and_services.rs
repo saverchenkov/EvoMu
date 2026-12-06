@@ -185,7 +185,7 @@ async fn test_structure_deployment_quantum_core_types_and_rename() {
         "feat:structures.structure-types",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock = std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(clock);
     let mut sess = pilot_in_space(&ctx, 6101, OWNER).await;
@@ -293,7 +293,7 @@ async fn test_structure_fuel_consumption_abandoned_and_service_modules() {
         "feat:structures.service-modules",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock = std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(clock);
     let mut sess = pilot_in_space(&ctx, 6102, OWNER).await;
@@ -405,7 +405,7 @@ async fn test_structure_market_clone_bay_and_reprocessing_services() {
         "feat:structures.service-reprocessing",
     ]);
 
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let clock = std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(clock);
     let mut sess = pilot_in_space(&ctx, 6103, OWNER).await;

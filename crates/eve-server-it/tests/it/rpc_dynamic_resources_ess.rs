@@ -156,7 +156,7 @@ async fn test_dynamic_resource_cache_dbs_and_settings() {
     // parity: rpc:dynamicResourceCacheMgr.GetDynamicResourceSettings
     // parity: rpc:dynamicResourceCacheMgr.get
     // parity: rpc:dynamicResourceCacheMgr.iteritems
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = setup_dynamic_resource_env(&ctx, 100_000_000.0, 500_000_000.0, 1.45).await;
@@ -310,7 +310,7 @@ async fn test_dynamic_resource_cache_ess_details_and_keys() {
     // parity: rpc:dynamicResourceCacheMgr.GetESSAgencyData
     // parity: rpc:dynamicResourceCacheMgr.GetESSReserveBankKeys
     // parity: rpc:dynamicResourceCacheMgr.GetESSSystemDetails
-    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = setup_dynamic_resource_env(&ctx, 60_000_000.0, 300_000_000.0, 1.35).await;

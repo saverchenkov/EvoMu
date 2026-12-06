@@ -196,7 +196,7 @@ async fn test_load_service_config_stepping_stats_and_season_end_time_live() {
     rpc(&ctx, &mut gm, "loadService", "StopLoad", &[]).await.expect("StopLoad");
     ctx.db.save_to_sqlite(&db_tmp.0).expect("save_to_sqlite");
     drop(ctx);
-    let reloaded = ServerContext::from_sqlite(&db_tmp.0).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let reloaded = ServerContext::from_sqlite(&db_tmp.0).expect("from_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&reloaded);
     reloaded.clock().advance_secs(3600);
     let mut gm2 = SessionState::new(10_003);
@@ -600,7 +600,7 @@ async fn test_quasar_payment_schedules_tokens_notices_and_domain_plans_live() {
     let seed_ctx = crate::crimewatch_timers_and_drones::crimewatch_drones_lifecycle::fast_raw_ctx();
     seed_ctx.db.save_to_sqlite(&db_tmp.0).expect("save seed");
     drop(seed_ctx);
-    let ctx = ServerContext::from_sqlite(&db_tmp.0).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::from_sqlite(&db_tmp.0).expect("from_sqlite").with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let base_unix = ctx.now_unix();
     let unauth = SessionState::new(15_000);

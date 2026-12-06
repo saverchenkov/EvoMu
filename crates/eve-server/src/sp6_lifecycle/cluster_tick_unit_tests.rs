@@ -5114,8 +5114,8 @@ async fn cluster_tick_economy_hooks_noop_when_unregistered_and_invoke_registered
 
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     assert!(
-        try_cluster_tick_economy_hooks(&ctx.sde).is_some(),
-        "default ServerContext must register ClusterTickEconomyHooks"
+        try_cluster_tick_economy_hooks(&ctx.sde).is_none(),
+        "bare eve-server ServerContext without eve-server-economy bundle must leave ClusterTickEconomyHooks unregistered"
     );
 
     // Fresh SDE without economy hooks executes cluster tick safely without panicking.

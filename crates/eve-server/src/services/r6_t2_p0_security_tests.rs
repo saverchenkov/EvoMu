@@ -8,10 +8,10 @@ use crate::services::quasar_sov_hub::{
     caller_can_take_corp_hangar_item, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
 };
 use eve_db::corp_roles::{
-    ROLE_CONTRACT_MANAGER, ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE, ROLE_STATION_MANAGER,
+    ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE, ROLE_STATION_MANAGER,
 };
 use eve_db::{
-    AllianceRecord, CharacterRecord, ContractRecord, CorpMemberRoleAssignment, CorporationRecord,
+    AllianceRecord, CharacterRecord, CorpMemberRoleAssignment, CorporationRecord,
     InventoryFlag, InventoryItemRecord, PersistedMercenaryDen, PersistedSovHubData,
     UpwellStructureRecord, WorldRepository, WorldStateSnapshot,
 };
@@ -208,110 +208,6 @@ fn r6_t2_01_issue_370_quasar_sov_cross_corp_takeover_blocked() {
     assert!(invoke_quasar(&router, "eve_public.sovereignty.hub.upgrade.api.ProcessConfigurationRequest", &ctx_a, &cfg_req).is_ok());
     assert!(invoke_quasar(&router, "eve_public.sovereignty.hub.workforce.api.ConfigureRequest", &ctx_a, &wf_req).is_ok());
     assert!(invoke_quasar(&router, "eve_public.sovereignty.skyhook.api.ActivateRequest", &ctx_a, &sky_req).is_ok());
-}
-
-/// `#371` (`R6-T2-02`): Prevents corporate contract item embezzlement, roleless deletion, expired re-deletion, and unchecked item teleportation.
-#[tokio::test]
-async fn r6_t2_02_issue_371_contract_delete_multiple_security() {
-    let ctx = test_ctx();
-    let (issuer_id, line_id, victim_id) = (90_000_001_i64, 90_000_002_i64, 90_000_003_i64);
-    let corp_id = 98_000_001_i64;
-    let station_id = 60_003_760_i64;
-
-    ctx.db.acquire_online_lock(1, 501, Some(issuer_id), true, 10_000).unwrap();
-    let (cid_corp, cid_personal, cid_expired, corp_item, escrow_item, victim_item) = ctx.db.with_mut_snapshot(|snap| {
-        seed_corp(snap, corp_id, 90_000_009, None);
-        snap.corporations.entry(corp_id).and_modify(|c| {
-            c.members.insert(issuer_id);
-            c.members.insert(line_id);
-            c.member_roles.insert(issuer_id, ROLE_CONTRACT_MANAGER);
-            c.member_roles.insert(line_id, 0);
-        });
-        for ch_id in [issuer_id, line_id] {
-            if let Some(ch) = snap.characters.get_mut(&ch_id) {
-                ch.corporation_id = corp_id;
-            }
-        }
-        let corp_item = 88_100_001_i64;
-        snap.items.insert(corp_item, InventoryItemRecord { item_id: corp_item, type_id: 587, owner_id: corp_id, location_id: 77_100_001, flag: InventoryFlag::Locked, quantity: 1, singleton: true, version: 1, ..Default::default() });
-        let escrow_item = 88_100_002_i64;
-        snap.items.insert(escrow_item, InventoryItemRecord { item_id: escrow_item, type_id: 34, owner_id: issuer_id, location_id: station_id, flag: InventoryFlag::Locked, quantity: 50, version: 1, ..Default::default() });
-        let victim_item = 88_100_003_i64;
-        snap.items.insert(victim_item, InventoryItemRecord { item_id: victim_item, type_id: 587, owner_id: victim_id, location_id: station_id, flag: InventoryFlag::Hangar, quantity: 1, singleton: true, version: 1, ..Default::default() });
-
-        let cid_corp = 77_100_001_i64;
-        snap.contracts.insert(cid_corp, ContractRecord { contract_id: cid_corp, issuer_id: line_id, issuer_corp_id: corp_id, for_corp: true, contract_type: "ItemExchange".into(), status: "Outstanding".into(), start_station_id: station_id, end_station_id: station_id, item_ids: vec![corp_item], ..Default::default() });
-        let cid_personal = 77_100_002_i64;
-        snap.contracts.insert(cid_personal, ContractRecord { contract_id: cid_personal, issuer_id, issuer_corp_id: corp_id, for_corp: false, contract_type: "ItemExchange".into(), status: "Outstanding".into(), start_station_id: station_id, end_station_id: station_id, item_ids: vec![escrow_item, victim_item], ..Default::default() });
-        let cid_expired = 77_100_003_i64;
-        snap.contracts.insert(cid_expired, ContractRecord { contract_id: cid_expired, issuer_id, issuer_corp_id: corp_id, for_corp: false, contract_type: "ItemExchange".into(), status: "Expired".into(), start_station_id: station_id, end_station_id: station_id, item_ids: vec![victim_item], ..Default::default() });
-        (cid_corp, cid_personal, cid_expired, corp_item, escrow_item, victim_item)
-    });
-
-    // 1. Line member without Contract Manager role cannot delete corp contract even if listed as issuer
-    let kw = HashMap::new();
-    let mut line_sess = sess(line_id, corp_id, 30_000_142, Some(station_id), 0);
-    line_sess.session_id = 501;
-    let r1 = ctx
-        .dispatch_rpc(
-            &mut line_sess,
-            "contractProxy",
-            None,
-            "DeleteMultipleContracts",
-            &[PyRep::List(vec![PyRep::Integer(cid_corp)])],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap();
-    if let PyRep::Tuple(parts) = r1 {
-        assert_eq!(parts[0].row_count(), Some(0));
-        assert_eq!(parts[1].row_count(), Some(1));
-    }
-
-    // 2. Contract Manager deleting corp contract settles missing-orig-flag item to corp_id + CorpDeliveries (NOT personal hangar!)
-    //    and rejects Expired contracts & unlocked foreign item_ids
-    let mut mgr_sess = sess(issuer_id, corp_id, 30_000_142, Some(station_id), ROLE_CONTRACT_MANAGER);
-    mgr_sess.session_id = 501;
-    let r2 = ctx
-        .dispatch_rpc(
-            &mut mgr_sess,
-            "contractProxy",
-            None,
-            "DeleteMultipleContracts",
-            &[PyRep::List(vec![
-                PyRep::Integer(cid_corp),
-                PyRep::Integer(cid_personal),
-                PyRep::Integer(cid_expired),
-            ])],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap();
-    if let PyRep::Tuple(parts) = r2 {
-        assert_eq!(parts[0].row_count(), Some(2));
-        assert_eq!(parts[1].row_count(), Some(1));
-    }
-
-    ctx.db.with_snapshot(|snap| {
-        let ci = &snap.items[&corp_item];
-        assert_eq!(ci.owner_id, corp_id);
-        assert_eq!(ci.location_id, station_id);
-        assert_eq!(ci.flag, InventoryFlag::CorpDeliveries);
-        assert!(ci.version > 1);
-
-        let ei = &snap.items[&escrow_item];
-        assert_eq!(ei.owner_id, issuer_id);
-        assert_eq!(ei.flag, InventoryFlag::Hangar);
-        assert!(ei.version > 1);
-
-        let vi = &snap.items[&victim_item];
-        assert_eq!(vi.owner_id, victim_id);
-        assert_eq!(vi.location_id, station_id);
-        assert_eq!(vi.flag, InventoryFlag::Hangar);
-    });
-    assert!(ctx.drain_notifications_for_char(issuer_id).iter().any(|n| n.event == "OnItemChange"));
 }
 
 /// `#372` (`R6-T2-03`): Blocks uncored/anchoring Metenox harvesting and corp/guest hangar fuel & gas drain.

@@ -66,7 +66,7 @@ async fn sleeper_hazard_damage_and_ghost_site_countdown() {
     let char_id: i64 = 90_040_001;
     let ship_id: i64 = 1_040_000_001;
     let db = Arc::new(WorldRepository::new_empty());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_300_000)));
 
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
@@ -214,7 +214,7 @@ async fn sleeper_hazard_damage_differentiates_thermal_gas_vs_kinetic_sentry_and_
     let sys_id: SolarSystemId = 30_000_142;
     let ship_id: i64 = 1_040_000_101;
     let db = Arc::new(WorldRepository::new_empty());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle
         .spawn_ball_with_combat(
@@ -299,7 +299,7 @@ fn ghost_site_timer_boundary_non_ghost_and_zero_duration_preserve() {
     let sys_id: SolarSystemId = 30_000_142;
     let missing_sys: SolarSystemId = 30_000_144;
     let db = Arc::new(WorldRepository::new_empty());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_economy::service_layer_bundle()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_100_000)));
 
     with_pve_exploration_reg(&ctx, |reg| {

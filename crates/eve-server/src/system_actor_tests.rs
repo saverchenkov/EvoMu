@@ -2932,14 +2932,14 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
             &mut session,
             "repairSvc",
             None,
-            "GetRepairQuotes",
+            "RepairAll",
             &ship_dmg_args,
             &kw,
             None,
         )
         .await
-        .expect_err("untethered ship in space must fail GetRepairQuotes with NotInStation");
-    assert_eq!(untethered_rep_err.code, "NotInStation");
+        .expect_err("untethered ship in space must fail RepairAll with NotDocked");
+    assert_eq!(untethered_rep_err.code, "NotDocked");
     assert_eq!(sys.command_panics.load(Ordering::SeqCst), 0);
 
     // 1. Panic while both write guards are held after mutating live ship combat/tether/scramble state.
@@ -2979,8 +2979,8 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
     assert!((prev_tidi - 1.0).abs() < 1e-12);
     assert!((sys.view().tidi_factor - 0.5).abs() < 1e-12);
 
-    // Path 1 + Path 2 (`repairSvc.GetRepairQuotes`): sees actor's post-panic damage (255.0 = 50 + 125 + 80)
-    // and tethered structure location while DB stays at full HP.
+    // Path 1 + Path 2 (`sample_live_ship_combat_hp` + `read_unified_ship_damage_state_with_live`):
+    // sees actor's post-panic damage (255.0 = 50 + 125 + 80) while DB stays at full HP.
     ctx.db.with_snapshot(|snap| {
         assert_eq!(
             snap.sp6_lifecycle.ship_combat_hp.get(&ship_id).copied(),
@@ -2991,36 +2991,20 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
             })
         );
     });
-    let dmg1_rep = ctx
-        .dispatch_rpc(
-            &mut session,
-            "repairSvc",
-            None,
-            "GetRepairQuotes",
-            &ship_dmg_args,
-            &kw,
-            None,
-        )
-        .await
-        .expect("tethered post-panic ship must resolve structure repair location");
-    let extract_ship_damage = |rep: &eve_proto::PyRep| -> f64 {
-        let eve_proto::PyRep::Dict(entries) = rep else {
-            panic!("expected GetRepairQuotes Dict, got {rep:?}");
-        };
-        let entry = entries
-            .iter()
-            .find_map(|(k, v)| (k.as_i64() == Some(ship_id)).then_some(v))
-            .unwrap_or_else(|| panic!("missing ship_id {ship_id} in GetRepairQuotes: {entries:?}"));
-        let report_item = match entry {
-            eve_proto::PyRep::List(items) => items.first().expect("non-empty damage report list"),
-            other => other,
-        };
-        report_item
-            .dict_get("damage")
-            .and_then(eve_proto::PyRep::as_f64)
-            .unwrap_or_else(|| panic!("missing float 'damage' in report {report_item:?}"))
-    };
-    assert!((extract_ship_damage(&dmg1_rep) - 255.0).abs() < 1e-6);
+    assert!(sys.view().is_ball_tethered(ship_id));
+    let live1 = crate::sp6_lifecycle::sample_live_ship_combat_hp(&ctx, ship_id, Some(sys_id));
+    let dmg1_total = ctx.db.with_snapshot(|snap| {
+        let u = crate::sp6_lifecycle::read_unified_ship_damage_state_with_live(
+            &ctx,
+            snap,
+            ship_id,
+            587,
+            Some((500.0, 500.0, 500.0)),
+            live1,
+        );
+        u.hull_damage + u.armor_damage + u.shield_damage
+    });
+    assert!((dmg1_total - 255.0).abs() < 1e-6);
 
     // Path 3 (`run_disconnect_teardown_sync`): sees post-panic warp scramble, suppressing emergency warp.
     crate::router::teardown_registry::run_disconnect_teardown_sync(&ctx, char_id, Some(&session));
@@ -3072,25 +3056,23 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
     assert!((healed_view_cs.armor_hp - 500.0).abs() < 1e-6);
     assert!((healed_view_cs.shield_hp - 500.0).abs() < 1e-6);
 
-    ctx.db.with_snapshot(|snap| {
+    let live2 = crate::sp6_lifecycle::sample_live_ship_combat_hp(&ctx, ship_id, Some(sys_id));
+    let dmg2_total = ctx.db.with_snapshot(|snap| {
         assert!(
             !snap.sp6_lifecycle.ship_combat_hp.contains_key(&ship_id),
             "panicked command's queued DB ShipCombatHp update must stay dropped"
         );
+        let u = crate::sp6_lifecycle::read_unified_ship_damage_state_with_live(
+            &ctx,
+            snap,
+            ship_id,
+            587,
+            Some((500.0, 500.0, 500.0)),
+            live2,
+        );
+        u.hull_damage + u.armor_damage + u.shield_damage
     });
-    let dmg2_rep = ctx
-        .dispatch_rpc(
-            &mut session,
-            "repairSvc",
-            None,
-            "GetRepairQuotes",
-            &ship_dmg_args,
-            &kw,
-            None,
-        )
-        .await
-        .expect("healed tethered ship GetRepairQuotes");
-    assert!(extract_ship_damage(&dmg2_rep).abs() < 1e-6);
+    assert!(dmg2_total.abs() < 1e-6);
 
     // Path 4 (`reconnect_character_in_space_sync`): reconnects against the live actor ball position.
     let reconnected = crate::sp6_lifecycle::reconnect_character_in_space_sync(&ctx, char_id);
