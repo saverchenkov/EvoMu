@@ -606,3 +606,157 @@ async fn war_registry_binds_departed_starter_npc_corp_after_join_faction_transit
     .expect_err("mutating DeclareWarAgainst must still fail for non-director FW member");
     assert_ne!(declare_denied.code, "");
 }
+
+#[tokio::test]
+async fn war_registry_public_foreign_corp_binding_enforces_war_auth_and_denies_unknown_ids() {
+    let (ctx, mut sess1, _sess2, corp1_id, corp2_id) =
+        setup_two_corps(66_100, "Starlight Vanguard", "SLVG", "Ironclad Guild", "IRGL").await;
+    let hq1 = 995_000_401;
+    let hq2 = 995_000_402;
+    insert_hqs(&ctx, hq1, corp1_id, hq2, corp2_id);
+
+    let war_res = rpc(
+        &ctx,
+        &mut sess1,
+        "warRegistry",
+        "DeclareWarAgainst",
+        &[PyRep::Integer(corp2_id), PyRep::Integer(hq1)],
+    )
+    .await
+    .expect("DeclareWarAgainst");
+    let war_id = field(&war_res, "warID").as_i64().expect("warID");
+
+    let surr = rpc(
+        &ctx,
+        &mut sess1,
+        "warsInfoMgr",
+        "CreateSurrenderNegotiation",
+        &[
+            PyRep::Integer(war_id),
+            PyRep::Real(2_500_000.0),
+            PyRep::String("Foreign secrecy test".into()),
+        ],
+    )
+    .await
+    .expect("CreateSurrenderNegotiation");
+    let neg_id = field(&surr, "negotiationID").as_i64().expect("neg_id");
+
+    // Third non-participant pilot in another corp can bind `warRegistry` to public corp2_id
+    // for `GetWars` lookups, while private negotiation reads and mutating war actions remain denied.
+    let outsider_uid = ctx.db.provision_player_account("war_outsider", "outsider-secret");
+    let outsider_cid = ctx
+        .db
+        .create_character(outsider_uid, "War Outsider", 1, 1, 11, 17, &ctx.sde)
+        .expect("create outsider")
+        .character_id;
+    let mut outsider =
+        select_pilot(&ctx, 66_110, "war_outsider", "outsider-secret", outsider_cid).await;
+
+    let bind_and_wars = rpc(
+        &ctx,
+        &mut outsider,
+        "warRegistry",
+        "MachoBindObject",
+        &[
+            PyRep::Tuple(vec![PyRep::Integer(corp2_id), PyRep::Integer(1)]),
+            PyRep::Tuple(vec![
+                PyRep::String("GetWars".into()),
+                PyRep::Tuple(vec![PyRep::Integer(corp2_id)]),
+                PyRep::Dict(Vec::new()),
+            ]),
+        ],
+    )
+    .await
+    .expect("public warRegistry MachoBindObject on existing player corp must succeed");
+    let PyRep::Tuple(bind_pair) = &bind_and_wars else {
+        panic!("expected MachoBindObject 2-tuple, got {bind_and_wars:?}");
+    };
+    let bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_pair[0])
+        .expect("bound warRegistry id");
+    let PyRep::Dict(war_entries) = &bind_pair[1] else {
+        panic!("expected GetWars dict, got {:?}", bind_pair[1]);
+    };
+    assert!(
+        war_entries.iter().any(|(k, _)| k.as_i64() == Some(war_id)),
+        "public GetWars should include active war {war_id} for corp {corp2_id}"
+    );
+
+    let kw = HashMap::new();
+    for (method, call_args) in [
+        ("GetSurrenderNegotiations", vec![PyRep::Integer(war_id)]),
+        ("GetWarNegotiation", vec![PyRep::Integer(neg_id)]),
+        ("AcceptSurrender", vec![PyRep::Integer(neg_id)]),
+        ("RetractMutualWar", vec![PyRep::Integer(war_id)]),
+        ("SetOpenForAllies", vec![PyRep::Integer(war_id), PyRep::Bool(true)]),
+    ] {
+        let out = common::borrow_wire_harness(&ctx, &mut outsider)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call_exchange("warRegistry", Some(bound_id), method, &call_args, &kw)
+            .await;
+        let err = out.result.expect_err(&format!(
+            "outsider holding public warRegistry binding must not invoke {method}"
+        ));
+        assert_ne!(err.code, "");
+    }
+
+    // Foreign pilot must also remain unable to use Corp 1's bound object ID or non-existent corp IDs.
+    let corp1_bound = rpc(
+        &ctx,
+        &mut sess1,
+        "warRegistry",
+        "Bind",
+        &[PyRep::Integer(corp1_id)],
+    )
+    .await
+    .expect("corp1 Bind")
+    .as_i64()
+    .expect("corp1 bound id") as u64;
+    let stolen_out = common::borrow_wire_harness(&ctx, &mut outsider)
+        .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+        .call_exchange(
+            "warRegistry",
+            Some(corp1_bound),
+            "GetWars",
+            &[PyRep::Integer(corp1_id)],
+            &kw,
+        )
+        .await;
+    let stolen_err = stolen_out
+        .result
+        .expect_err("outsider must not use corp1's bound object id");
+    assert_eq!(
+        stolen_err.code,
+        "BoundObjectOwnershipViolation" // rpc-lint: allow error code assertion
+    );
+
+    for bad_oid in [0_i64, -42_i64, 999_999_888_i64] {
+        let err = rpc(
+            &ctx,
+            &mut outsider,
+            "warRegistry",
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(bad_oid), PyRep::Integer(1)]),
+                PyRep::None,
+            ],
+        )
+        .await
+        .expect_err(&format!("unknown/non-positive warRegistry id {bad_oid} must fail"));
+        assert_eq!(
+            err.code,
+            "BindAuthorizationDenied" // rpc-lint: allow error code assertion
+        );
+    }
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.wars[&war_id].active, "war must remain active");
+        assert!(
+            !snap
+                .war_state
+                .wars
+                .get(&war_id)
+                .is_some_and(|m| m.open_for_allies),
+            "outsider SetOpenForAllies must not mutate war state"
+        );
+    });
+}

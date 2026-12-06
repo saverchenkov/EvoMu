@@ -2022,7 +2022,7 @@
     "warRegistry.GetSurrenderNegotiations": "TargetOwnedAction",
     "warRegistry.GetWarNegotiation": "StrictProtected",
     "warRegistry.GetWars": "AuthRead",
-    "warRegistry.MachoBindObject": "TargetOwnedAction",
+    "warRegistry.MachoBindObject": "SelfScopedMutation",
     "warRegistry.MachoResolveObject": "AuthRead",
     "warRegistry.RetractMutualWar": "StrictProtected",
     "warRegistry.RetractWarAllyOffer": "StrictProtected",
