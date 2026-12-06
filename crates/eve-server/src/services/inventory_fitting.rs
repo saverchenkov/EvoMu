@@ -731,15 +731,118 @@ pub(crate) async fn handle_invbroker_add(
                 });
                 if item_cat_opt == Some(8) && matches!(flag_u16, 11..=34) {
                     let current_dock = session.station_id.or(session.structure_id);
-                    return match ctx.load_charge_into_weapon_slot(char_id, new_loc, flag, item_id, current_dock) {
-                        Ok((loaded_id, loaded_type_id, loaded_qty, loaded_ver)) => {
-                            let mod_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
-                                snap.items
-                                    .values()
-                                    .filter(|i| i.location_id == new_loc && i.flag == flag && i.item_id != loaded_id && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 7))
-                                    .map(|i| i.item_id)
-                                    .collect()
-                            });
+                    let load_tx = ctx.db.try_with_mut_snapshot(|snap| {
+                        let mut prev_slot_charges: std::collections::BTreeMap<u32, (i32, Option<i64>)> =
+                            std::collections::BTreeMap::new();
+                        for i in snap.items.items_in_location_with_flag(new_loc, flag) {
+                            if i.quantity > 0
+                                && ctx
+                                    .sde
+                                    .types
+                                    .get(&i.type_id)
+                                    .is_some_and(|t| t.category_id == 8)
+                            {
+                                let entry = prev_slot_charges.entry(i.type_id).or_insert((0, None));
+                                entry.0 = entry.0.saturating_add(i.quantity);
+                                if entry.1.is_none_or(|prev_id| i.item_id < prev_id) {
+                                    entry.1 = Some(i.item_id);
+                                }
+                            }
+                        }
+
+                        let (loaded_id, loaded_type_id, loaded_qty, loaded_ver) = ctx
+                            .load_charge_into_weapon_slot_in_snapshot(
+                                snap,
+                                char_id,
+                                new_loc,
+                                flag,
+                                item_id,
+                                current_dock,
+                            )?;
+
+                        let loaded_rec = snap.items.get(&loaded_id).cloned();
+                        let mod_ids: Vec<i64> = snap
+                            .items
+                            .items_in_location_with_flag(new_loc, flag)
+                            .filter(|i| {
+                                i.item_id != loaded_id
+                                    && ctx
+                                        .sde
+                                        .types
+                                        .get(&i.type_id)
+                                        .is_some_and(|t| t.category_id == 7)
+                            })
+                            .map(|i| i.item_id)
+                            .collect();
+                        Ok((
+                            loaded_id,
+                            loaded_type_id,
+                            loaded_qty,
+                            loaded_ver,
+                            prev_slot_charges,
+                            loaded_rec,
+                            mod_ids,
+                        ))
+                    });
+                    return match load_tx {
+                        Ok((
+                            loaded_id,
+                            loaded_type_id,
+                            loaded_qty,
+                            loaded_ver,
+                            prev_slot_charges,
+                            loaded_rec,
+                            mod_ids,
+                        )) => {
+                            ctx.invalidate_ship_fitting(new_loc);
+                            // V24.02 `clientDogmaLocation` does not subscribe to `OnGodmaPrimeItem`
+                            // and only inserts live charge sublocations `(ship_id, flag, type_id)`
+                            // into `dogmaItems` / `ship.subLocations` via `OnModuleAttributeChanges`
+                            // (`attributeQuantity` 805 > 0). Expel any replaced charge type first so
+                            // `SetSubLocation` never collides, then prime `godma` and emit attr 805
+                            // before `OnChargeLoadedToModule` so subsequent unloads or probe launches
+                            // never raise `KeyError: (ship_id, flag, type_id)` in `UnfitItemFromLocation`.
+                            let mut prev_same_qty = 0_i32;
+                            let mut prev_same_id: Option<i64> = None;
+                            for (prev_tid, (prev_qty, first_id)) in prev_slot_charges {
+                                if prev_tid == loaded_type_id {
+                                    prev_same_qty = prev_qty;
+                                    prev_same_id = first_id;
+                                } else if prev_qty > 0 {
+                                    fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                                        ctx,
+                                        char_id,
+                                        new_loc,
+                                        flag,
+                                        prev_tid,
+                                        prev_qty,
+                                        0,
+                                    );
+                                }
+                            }
+                            if let Some(ref rec) = loaded_rec {
+                                if rec.quantity > 0 {
+                                    let is_new_subloc = prev_same_qty == 0;
+                                    let swapped_same_type_item =
+                                        prev_same_id.is_some_and(|pid| pid != rec.item_id);
+                                    if is_new_subloc || swapped_same_type_item {
+                                        fitting_module_cycles::emit_godma_charge_sublocation_prime(
+                                            ctx, char_id, new_loc, rec,
+                                        );
+                                    }
+                                    if is_new_subloc || prev_same_qty != rec.quantity {
+                                        fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                                            ctx,
+                                            char_id,
+                                            new_loc,
+                                            flag,
+                                            loaded_type_id,
+                                            prev_same_qty,
+                                            rec.quantity,
+                                        );
+                                    }
+                                }
+                            }
                             crate::services::notify_emitters_seasons_tactical::emit_charge_and_bank_ammo_loaded(ctx, char_id, new_loc, &mod_ids);
                             crate::services::operations_manager_helpers::record_invbroker_add_operation_event(ctx, char_id, 0, new_loc, flag, loaded_type_id, loaded_qty);
                             Some(Ok(PyRep::keyval([
@@ -2420,6 +2523,22 @@ pub(crate) async fn handle_invbroker_add(
                             fitting_module_cycles::emit_godma_charge_sublocation_prime(
                                 ctx, char_id, new_loc, post_c,
                             );
+                            if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(
+                                post_c.flag,
+                            ) && post_c.quantity > 0
+                            {
+                                // Register the reslotted charge sublocation in `clientDogmaLocation.dogmaItems`
+                                // (`OnGodmaPrimeItem` only primes legacy `godma.StateManager`).
+                                fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                                    ctx,
+                                    char_id,
+                                    new_loc,
+                                    post_c.flag,
+                                    post_c.type_id,
+                                    0,
+                                    post_c.quantity,
+                                );
+                            }
                         }
                     } else if old_was_fitted {
                         ctx.invalidate_ship_fitting(old_loc_id);

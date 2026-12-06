@@ -2692,6 +2692,19 @@ pub fn emit_module_fitted_notifications(
 
     let type_rec_opt = ctx.sde.types.get(&item.type_id);
     if type_rec_opt.is_some_and(|t| t.category_id == 8) {
+        if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(item.flag)
+            && item.quantity > 0
+        {
+            emit_charge_sublocation_quantity_change(
+                ctx,
+                char_id,
+                ship_id,
+                item.flag,
+                item.type_id,
+                0,
+                item.quantity,
+            );
+        }
         return None;
     }
 

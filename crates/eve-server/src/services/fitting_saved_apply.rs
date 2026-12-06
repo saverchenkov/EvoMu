@@ -3076,6 +3076,10 @@ fn validate_and_apply_fitting_with_options(
     }
     let mut fit_by_ship: HashMap<i64, Option<eve_dogma::ShipFittingEngine>> = HashMap::new();
     if fitted_count > 0 && !moved_items.is_empty() && emit_single_item_change {
+        let mut fitted_charge_sublocs: std::collections::BTreeMap<
+            (i64, u16, u32),
+            eve_db::InventoryItemRecord,
+        > = std::collections::BTreeMap::new();
         for item in &moved_items {
             if let Some(&online) = fitted_online_states.get(&item.item_id) {
                 let fit_opt = fit_by_ship
@@ -3092,7 +3096,50 @@ fn validate_and_apply_fitting_with_options(
                     fit_opt.as_ref(),
                     false,
                 );
+            } else if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(item.flag)
+                && item.quantity > 0
+                && ctx
+                    .sde
+                    .types
+                    .get(&item.type_id)
+                    .is_some_and(|t| t.category_id == 8)
+            {
+                fitted_charge_sublocs
+                    .entry((item.location_id, item.flag as u16, item.type_id))
+                    .and_modify(|agg| {
+                        agg.quantity = agg.quantity.saturating_add(item.quantity);
+                    })
+                    .or_insert_with(|| item.clone());
             }
+        }
+        // Prime `godma` and register `clientDogmaLocation` sublocations for any slot-loaded
+        // charges placed directly by single-ship `FitFitting` (`fitData` with module slot flags).
+        for ((ship_id, _, _), mut agg_charge) in fitted_charge_sublocs {
+            let live_slot_qty: i32 = ctx.db.with_snapshot(|snap| {
+                snap.items
+                    .items_in_location_with_flag(ship_id, agg_charge.flag)
+                    .filter(|i| i.type_id == agg_charge.type_id && i.quantity > 0)
+                    .map(|i| i.quantity)
+                    .fold(0_i32, i32::saturating_add)
+            });
+            if live_slot_qty > 0 {
+                agg_charge.quantity = live_slot_qty;
+            }
+            crate::services::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime(
+                ctx,
+                char_id,
+                ship_id,
+                &agg_charge,
+            );
+            crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                ctx,
+                char_id,
+                ship_id,
+                agg_charge.flag,
+                agg_charge.type_id,
+                0,
+                agg_charge.quantity,
+            );
         }
     }
     if fitted_count > 0 {
