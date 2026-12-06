@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import sqlite3
 import sys
@@ -18,7 +19,10 @@ import time
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore[no-redef]
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 import types
 from typing import Any, Dict, List, Optional, Set, Tuple
 import unittest
@@ -30,6 +34,185 @@ if str(HARNESS_DIR) not in sys.path:
 
 import multi_client_stress as mcs  # noqa: E402
 import playtester  # noqa: E402
+
+
+def _strip_toml_comment(line: str) -> str:
+    """Strip any `# ...` comment outside single- or double-quoted TOML strings."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _split_toml_array(inner: str) -> List[str]:
+    """Split top-level comma-separated elements of a TOML array respecting strings/nesting."""
+    items: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_double = False
+    in_single = False
+    escaped = False
+    for ch in inner:
+        if in_double:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == "[":
+                depth += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                token = "".join(buf).strip()
+                if token:
+                    items.append(token)
+                buf = []
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _toml_bracket_balance(text: str) -> int:
+    """Return unmatched `[` minus `]` count outside quoted strings."""
+    depth = 0
+    in_double = False
+    in_single = False
+    escaped = False
+    for ch in text:
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+    return depth
+
+
+def _parse_simple_toml(text: str) -> Dict[str, Any]:
+    """Pure-Python TOML subset fallback parser for Python < 3.11 without tomllib/tomli."""
+    root: Dict[str, Any] = {}
+    cur: Dict[str, Any] = root
+
+    def _parse_val(raw: str) -> Any:
+        v = raw.strip()
+        if v == "true":
+            return True
+        if v == "false":
+            return False
+        if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+            return json.loads(v)
+        if v.startswith("'") and v.endswith("'") and len(v) >= 2:
+            return v[1:-1]
+        if v.startswith("[") and v.endswith("]"):
+            inner = v[1:-1].strip()
+            if not inner:
+                return []
+            return [_parse_val(elem) for elem in _split_toml_array(inner)]
+        if re.fullmatch(r"[+-]?\d(?:_?\d)*", v):
+            return int(v.replace("_", ""))
+        if re.fullmatch(
+            r"[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?[eE][+-]?\d(?:_?\d)*", v
+        ) or re.fullmatch(r"[+-]?\d(?:_?\d)*\.\d(?:_?\d)*", v):
+            return float(v.replace("_", ""))
+        raise ValueError(f"Unsupported TOML value in fallback parser: {v!r}")
+
+    def _descend_table(parts: List[str]) -> Dict[str, Any]:
+        target: Any = root
+        for part in parts:
+            nxt = target.setdefault(part, {})
+            if isinstance(nxt, list):
+                nxt = nxt[-1]
+            target = nxt
+        return target
+
+    raw_lines = text.splitlines()
+    idx = 0
+    while idx < len(raw_lines):
+        line = _strip_toml_comment(raw_lines[idx]).strip()
+        idx += 1
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            parts = [p.strip() for p in line[2:-2].split(".")]
+            parent = _descend_table(parts[:-1]) if len(parts) > 1 else root
+            arr = parent.setdefault(parts[-1], [])
+            item: Dict[str, Any] = {}
+            arr.append(item)
+            cur = item
+        elif line.startswith("[") and line.endswith("]"):
+            parts = [p.strip() for p in line[1:-1].split(".")]
+            cur = _descend_table(parts)
+        elif "=" in line:
+            k_raw, v_raw = line.split("=", 1)
+            v_accum = v_raw.strip()
+            while v_accum.startswith("[") and _toml_bracket_balance(v_accum) > 0 and idx < len(raw_lines):
+                cont = _strip_toml_comment(raw_lines[idx]).strip()
+                idx += 1
+                if cont:
+                    v_accum = f"{v_accum} {cont}"
+            key_parts = [p.strip() for p in k_raw.strip().split(".")]
+            dest = cur
+            for kp in key_parts[:-1]:
+                dest = dest.setdefault(kp, {})
+            dest[key_parts[-1]] = _parse_val(v_accum)
+        else:
+            raise ValueError(f"Unsupported TOML line in fallback parser: {line!r}")
+    return root
+
+
+def _loads_toml(text: str) -> Dict[str, Any]:
+    """Parse TOML via stdlib tomllib/tomli when available, else pure-Python fallback."""
+    return tomllib.loads(text) if tomllib is not None else _parse_simple_toml(text)
 
 
 def _create_test_world_sqlite(db_path: Path) -> None:
@@ -1191,7 +1374,7 @@ class MultiClientStressTests(unittest.TestCase):
                 worker_specs=specs,
             )
             text = toml_path.read_text(encoding="utf-8")
-            parsed = tomllib.loads(text)
+            parsed = _loads_toml(text)
             self.assertIs(parsed["scheduled_downtime_enabled"], False)
             self.assertIs(parsed["feature_flags"]["gm_mode"], True)
             self.assertIs(parsed["feature_flags"]["seed_demo"], False)
@@ -1261,6 +1444,87 @@ class MultiClientStressTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 mcs.assert_no_time_warp_action("execute_action", bad_override)
+
+    def test_toml_fallback_parser_matches_generated_config_and_syntax(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ports = mcs.allocate_stress_ports(4)
+            specs = mcs.build_worker_specs(4, out_dir=tmp_path / "out", stage_root=tmp_path / "stage", ports=ports)
+            toml_path = mcs.write_stress_server_config(
+                tmp_path / "stress_server.toml",
+                ports=ports,
+                sde_path=tmp_path / "evomu_sde.sqlite",
+                world_db_path=tmp_path / "stress_world.sqlite",
+                worker_specs=specs,
+            )
+            text = toml_path.read_text(encoding="utf-8")
+            fallback_parsed = _parse_simple_toml(text)
+            with mock.patch.object(sys.modules[__name__], "tomllib", None):
+                via_loader = _loads_toml(text)
+            self.assertEqual(via_loader, fallback_parsed)
+            if tomllib is not None:
+                self.assertEqual(fallback_parsed, tomllib.loads(text))
+            self.assertIs(fallback_parsed["scheduled_downtime_enabled"], False)
+            self.assertIs(fallback_parsed["feature_flags"]["gm_mode"], True)
+            self.assertIs(fallback_parsed["feature_flags"]["seed_demo"], False)
+            self.assertEqual(len(fallback_parsed["admin_accounts"]), 1)
+            self.assertEqual(fallback_parsed["admin_accounts"][0]["character_id"], mcs.STRESS_GM_CHAR_ID)
+            self.assertEqual(len(fallback_parsed["player_accounts"]), 4)
+            for idx, acct in enumerate(fallback_parsed["player_accounts"]):
+                starter = acct["starter_character"]
+                self.assertEqual(starter["name"], specs[idx].character_name)
+                self.assertIsInstance(starter["initial_balance_isk"], int)
+                self.assertNotIsInstance(starter["initial_balance_isk"], bool)
+                self.assertEqual(starter["initial_balance_isk"], mcs.DEFAULT_STARTER_BALANCE_ISK)
+
+        sample = "\n".join(
+            [
+                "# Full-line comment",
+                'title = "stress # not-a-comment"  # inline comment',
+                "literal = 'raw\\path # kept'",
+                "enabled = true",
+                "disabled = false",
+                "count = -42_000",
+                "ratio = 3.25",
+                "sci = 1.5e2",
+                'tags = ["a, b", "c", ] # trailing comma',
+                "matrix = [",
+                "  [1, 2], # row 1",
+                "  [3, 4],",
+                "]",
+                "empty_arr = []",
+                "",
+                "[nested.section] # table comment",
+                "val = 7",
+                "",
+                "[[items]]",
+                'name = "first"',
+                "[items.meta]",
+                "weight = 1.5",
+                "[[items]]",
+                'name = "second"',
+                "[items.meta]",
+                "weight = 2.0",
+            ]
+        )
+        parsed_sample = _parse_simple_toml(sample)
+        if tomllib is not None:
+            self.assertEqual(parsed_sample, tomllib.loads(sample))
+        self.assertEqual(parsed_sample["title"], "stress # not-a-comment")
+        self.assertEqual(parsed_sample["literal"], "raw\\path # kept")
+        self.assertIs(parsed_sample["enabled"], True)
+        self.assertIs(parsed_sample["disabled"], False)
+        self.assertEqual(parsed_sample["count"], -42000)
+        self.assertIsInstance(parsed_sample["count"], int)
+        self.assertAlmostEqual(parsed_sample["ratio"], 3.25)
+        self.assertIsInstance(parsed_sample["ratio"], float)
+        self.assertAlmostEqual(parsed_sample["sci"], 150.0)
+        self.assertEqual(parsed_sample["tags"], ["a, b", "c"])
+        self.assertEqual(parsed_sample["matrix"], [[1, 2], [3, 4]])
+        self.assertEqual(parsed_sample["empty_arr"], [])
+        self.assertEqual(parsed_sample["nested"]["section"]["val"], 7)
+        self.assertEqual([it["name"] for it in parsed_sample["items"]], ["first", "second"])
+        self.assertEqual([it["meta"]["weight"] for it in parsed_sample["items"]], [1.5, 2.0])
 
     def test_conservation_exact_isk_escrow_fees_taxes_and_mismatch_detection(self):
         with tempfile.TemporaryDirectory() as tmp:
